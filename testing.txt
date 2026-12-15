@@ -1,0 +1,301 @@
+==============================================================================
+TESTING.TXT - check every Milestone 1 deliverable on the other computer
+==============================================================================
+Do this AFTER instructions.txt has finished with the green message:
+  DONE - Milestone 1 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Each check has: WHAT IT PROVES, the commands to paste, and EXPECT.
+  - Copy the commands between the lines  >>> PASTE  and  <<< END .
+  - "Terminal 1" and "Terminal 2" mean two PowerShell terminals in VS Code
+    (in the terminal panel, click the + button to open the second one).
+  - Lines starting with # are comments; pasting them does no harm.
+
+==============================================================================
+SETUP - paste this into BOTH terminals first
+==============================================================================
+In VS Code: File > Open Folder (the repository), then open two terminals.
+
+>>> PASTE (Terminal 1 AND Terminal 2)
+$py   = ".\.venv\Scripts\python.exe"
+$cfg  = "$env:LOCALAPPDATA\LocalAssistant\config.toml"
+$data = "$env:LOCALAPPDATA\LocalAssistant\data"
+New-Item -ItemType Directory -Force (Split-Path $cfg) | Out-Null
+<<< END
+
+EXPECT: nothing is printed. If you open a new terminal later, paste this again.
+
+==============================================================================
+CHECK 1 - Reproducible setup and secrets policy
+==============================================================================
+WHAT IT PROVES: the README, the pinned requirements and .gitignore exist, and
+secrets / local data / the venv are kept out of git.
+
+>>> PASTE (Terminal 2)
+Get-ChildItem -Name README.md, .gitignore, .env.example, requirements.txt, requirements-dev.txt
+git check-ignore -v .env config.toml .venv data logs observability
+<<< END
+
+EXPECT:
+  - the 5 file names are listed;
+  - each of the 6 names is shown with the .gitignore line that ignores it.
+  (Step 5 of instructions.txt already proved the setup rebuilds the exact same files.)
+
+==============================================================================
+CHECK 2 - Settings from several sources and which one wins (ALL sources at once)
+==============================================================================
+WHAT IT PROVES: the order, lowest to highest priority, is
+  defaults < config.toml < .env < environment variables < --set
+The same setting (port) is set in ALL sources at once; then the strongest
+source is removed one by one, and each time the next one takes over.
+
+>>> PASTE (Terminal 2)
+Set-Content $cfg 'port = 8001'
+Set-Content .env 'ASSISTANT_PORT=8002'
+$env:ASSISTANT_PORT = "8003"
+"--- all five sources set:"; & $py src\main.py --set port=8004 config show | Select-String '^port'
+"--- without --set:";        & $py src\main.py config show | Select-String '^port'
+Remove-Item Env:ASSISTANT_PORT
+"--- without environment:";  & $py src\main.py config show | Select-String '^port'
+Remove-Item .env
+"--- without .env:";         & $py src\main.py config show | Select-String '^port'
+Remove-Item $cfg
+"--- without config.toml:";  & $py src\main.py config show | Select-String '^port'
+<<< END
+
+EXPECT (the value and the source on the port line):
+  --- all five sources set:  port : 8004   from --set
+  --- without --set:         port : 8003   from environment
+  --- without environment:   port : 8002   from .env file .env
+  --- without .env:          port : 8001   from config file ...\LocalAssistant\config.toml
+  --- without config.toml:   port : 8080   from default
+
+The same rule holds for every setting. The automated test
+test_precedence_config_then_dotenv_then_environment_then_set (tests\test_settings.py)
+checks this too, with all four files/variables set at the same time.
+
+==============================================================================
+CHECK 3 - A clear error when a setting is wrong
+==============================================================================
+WHAT IT PROVES: a typo or a bad value stops the program with a message that
+names the setting, where it came from and what is allowed.
+
+>>> PASTE (Terminal 2)
+Set-Content $cfg "timezne = 'Asia/Kolkata'`nport = 'abc'"
+& $py src\main.py config check; "exit code: $LASTEXITCODE"
+Remove-Item $cfg
+<<< END
+
+EXPECT:
+  Configuration problem - nothing was started.
+  unknown setting 'timezne' ... did you mean 'timezone'?
+  'port' = 'abc' ... must be a whole number from 1 to 65535
+  exit code: 2
+
+==============================================================================
+CHECK 4 - Change settings while it runs (and which ones may change)
+==============================================================================
+WHAT IT PROVES: safe settings change without a restart; restart-only settings
+are reported; a bad edit is rejected and the old settings stay.
+The rule: log_level, timezone and the secrets change live;
+host, port and data_dir need a restart (see the table in README.md).
+
+Start the service:
+>>> PASTE (Terminal 1)
+& $py src\main.py
+<<< END
+
+EXPECT (Terminal 1): listening on http://127.0.0.1:8080 (Ctrl+C to stop) ...
+
+Now paste these lines ONE AT A TIME and watch Terminal 1 after each one:
+>>> PASTE (Terminal 2)
+Set-Content $cfg 'log_level = "DEBUG"'
+Set-Content $cfg "log_level = 'DEBUG'`nport = 9000"
+Set-Content $cfg 'log_level = "LOUD"'
+Remove-Item $cfg
+<<< END
+
+EXPECT (Terminal 1, within about a second of each line):
+  1st line: settings applied without restart: log_level
+  2nd line: restart needed to apply: port (still using the old value)
+  3rd line: settings change rejected, still using the previous settings ...
+Leave the service running for CHECK 5.
+
+==============================================================================
+CHECK 5 - The baseline still works (health check and PORT)
+==============================================================================
+WHAT IT PROVES: every GET still returns {"status": "ok"}, like the original main.py.
+
+>>> PASTE (Terminal 2)
+Invoke-RestMethod http://127.0.0.1:8080/health
+Invoke-RestMethod http://127.0.0.1:8080/anything
+<<< END
+
+EXPECT: status : ok   (both times)
+
+Now stop the service: click Terminal 1 and press Ctrl+C. Then start it on another port:
+>>> PASTE (Terminal 1)
+$env:PORT = "9123"; & $py src\main.py
+<<< END
+
+>>> PASTE (Terminal 2)
+Invoke-RestMethod http://127.0.0.1:9123/health
+<<< END
+
+EXPECT: status : ok
+Then press Ctrl+C in Terminal 1 and paste there:
+>>> PASTE (Terminal 1)
+Remove-Item Env:PORT
+<<< END
+
+==============================================================================
+CHECK 6 - A data folder the user can choose
+==============================================================================
+WHAT IT PROVES: the data location is a setting, and a missing drive
+(for example an unplugged external disk) is reported clearly.
+
+>>> PASTE (Terminal 2)
+& $py src\main.py --set data_dir=$HOME\AssistantData2 config show
+& $py src\main.py --set data_dir=Q:\Assistant config check; "exit code: $LASTEXITCODE"
+<<< END
+
+EXPECT:
+  1st command: data_dir ... AssistantData2 ... from --set
+  2nd command: drive Q:\ is not available (is the external drive connected?)
+               exit code: 2
+  (If you really have a Q: drive, use a letter you do not have.)
+To change it for good: put data_dir = 'D:\\AssistantData' in config.toml,
+or set the environment variable ASSISTANT_DATA_DIR.
+
+==============================================================================
+CHECK 7 - Logging that never exposes anything sensitive
+==============================================================================
+WHAT IT PROVES: secrets are masked in logs, in "config show" and in the
+observability files, and secrets are refused in config.toml.
+
+Create a test .env (it is git-ignored, so it is never committed):
+>>> PASTE (Terminal 2)
+Set-Content .env 'ASSISTANT_LLM_API_KEY=sk-test-1234567890'
+<<< END
+
+Start the service:
+>>> PASTE (Terminal 1)
+& $py src\main.py
+<<< END
+
+Send a request that contains a secret:
+>>> PASTE (Terminal 2)
+Invoke-RestMethod "http://127.0.0.1:8080/x?token=abc12345"
+<<< END
+
+Stop the service: click Terminal 1 and press Ctrl+C. Then:
+>>> PASTE (Terminal 2)
+Get-ChildItem $data -Recurse -File | Select-String -SimpleMatch 'sk-test-1234567890','abc12345'
+& $py src\main.py config show | Select-String llm_api_key
+Get-Content "$data\logs\assistant.log" -Tail 3
+Set-Content $cfg 'api_token = "abc"'; & $py src\main.py config check; Remove-Item $cfg
+Remove-Item .env
+<<< END
+
+EXPECT:
+  - the first command prints NOTHING (no secret is stored anywhere);
+  - config show shows: llm_api_key : '********'
+  - the log lines are JSON and each one has a "run_id";
+  - the api_token line is refused with:
+      'api_token' is a secret: put it in .env or an environment variable ...
+
+==============================================================================
+CHECK 8 - Observability system
+==============================================================================
+WHAT IT PROVES: one global recorder; every run has a unique id and its own
+folder; each entry has a timestamp, status, duration and cost.
+
+>>> PASTE (Terminal 2)
+& $py src\main.py runs list
+Get-ChildItem "$data\observability\runs" -Recurse | Select-Object FullName
+$run = Get-ChildItem "$data\observability\runs" -Recurse -Filter run.json | Sort-Object { $_.Directory.Name } | Select-Object -Last 1
+Get-Content $run.FullName
+Get-Content (Join-Path $run.DirectoryName 'events.jsonl')
+<<< END
+
+EXPECT:
+  - runs list: one line per run with run_id, kind "serve", status "ok", duration;
+  - the layout is  runs\<date>\<run_id>\run.json  and  events.jsonl
+    (the date is in UTC, so late evening in India can show the previous day);
+  - run.json has: run_id, kind, status, started, ended, duration_ms, cost_usd;
+  - each events.jsonl line has: time, run_id, event, status, duration_ms,
+    cost_usd (null here, because nothing has been charged yet);
+  - the same run_id appears in logs\assistant.log (CHECK 7).
+
+==============================================================================
+CHECK 9 - Shared project terms (Event, Task, Note)
+==============================================================================
+WHAT IT PROVES: the shared records work as the scenario needs: a late-night
+flight across midnight, odd characters kept exactly, a note from day one
+still opens.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_models.py -v
+<<< END
+
+EXPECT: 5 passed
+
+==============================================================================
+CHECK 10 - The automated test suite
+==============================================================================
+WHAT IT PROVES: the whole test suite and the lint checks pass.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest -v
+& $py -m ruff check .
+& $py -m ruff format --check .
+<<< END
+
+EXPECT:
+  32 passed
+  All checks passed!
+  18 files already formatted
+
+==============================================================================
+CHECK 11 - Plan, gap log and design note
+==============================================================================
+WHAT IT PROVES: the "before you code" plan and the documentation exist.
+
+>>> PASTE (Terminal 2)
+Get-ChildItem docs -Name
+Get-Content docs\M1-plan.md
+<<< END
+
+EXPECT:
+  M1-design-note.md
+  M1-plan.md
+  gap-log.md
+  and the plan shows: Risks, Assumptions, Not clear from the brief, Done when.
+
+==============================================================================
+CLEAN UP - when you are finished
+==============================================================================
+>>> PASTE (Terminal 2)
+Remove-Item $cfg, .env -ErrorAction SilentlyContinue
+git status
+<<< END
+
+EXPECT: git status lists only project files - no .env, no config.toml, no data.
+
+==============================================================================
+QUICK SUMMARY - which check proves which deliverable (PDF page 3)
+==============================================================================
+  Reproducible setup + secrets kept out of git ......... CHECK 1 (+ instructions.txt Step 5)
+  Settings from several sources + which one wins ....... CHECK 2
+  Clear error when a setting is wrong .................. CHECK 3
+  Change settings while running + the rule ............ CHECK 4
+  Local data location the user can choose .............. CHECK 6
+  Logging without exposing anything sensitive .......... CHECK 7
+  Observability system ................................. CHECK 8
+  Initial automated test suite ......................... CHECK 9, CHECK 10
+  Shared project terms (goal) .......................... CHECK 9
+  Baseline still works (earlier work keeps working) .... CHECK 5
+  One-page plan ("Before you code") .................... CHECK 11
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE
