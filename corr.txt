@@ -1,0 +1,2 @@
+git config core.autocrlf
+[IO.File]::ReadAllText("$PWD\src\assistant\models.py").Contains("`r`n")
