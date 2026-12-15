@@ -1,2 +1,10 @@
 git config core.autocrlf
 [IO.File]::ReadAllText("$PWD\src\assistant\models.py").Contains("`r`n")
+
+
+
+
+
+
+
+$t=[IO.File]::ReadAllText("C:\Users\kkumar92\Downloads\insta2.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
