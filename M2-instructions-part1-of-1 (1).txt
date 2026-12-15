@@ -1,0 +1,1811 @@
+==============================================================================
+M2-instructions-part1-of-1.txt
+M2 - data layer - SQLite storage, migrations, history, search, conflict and retention rules  |  PART 1 OF 1
+==============================================================================
+Upgrades the project from M1 to M2. This part contains: Steps 0-7.2, 13 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M2-instructions-part1-of-1.txt.
+  2. In VS Code open the repository (on your milestone-2 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M2-instructions-part1-of-1.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: check that M1 is in place (this milestone builds on it)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+if (-not ((Test-Path (Join-Path $global:ProjectRoot 'src\assistant\settings.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\observe.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\models.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'tests\test_settings.py')))) { throw "M1 files are missing. Set up M1 first (or switch to its branch), then run this again." }
+Write-Host "M1 found - OK" -ForegroundColor Green
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: M1 found - OK (green)
+
+--- STEP 2: back up the 5 files this milestone replaces (to your temp folder)
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$dest = Join-Path $env:TEMP ('M2-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+foreach ($f in @('README.md', 'docs/gap-log.md', 'src/assistant/app.py', 'src/assistant/settings.py', 'tests/test_app.py')) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item (Join-Path $global:ProjectRoot $f) $to }
+Write-Host "Backed up to $dest"
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Backed up to ...\AppData\Local\Temp\M2-backup-<date>
+
+--- STEP 3: make sure .venv exists and has the pinned packages (no new packages in M2)
+#>>>>> BEGIN STEP 3 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code and run again." }
+}
+Invoke-Checked 'Installing / checking pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -q -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3 <<<<< copy up to the line above
+You should see: No broken requirements found.
+
+--- STEP 4.01: README.md - CHANGED (replaces the old file), 76 lines. adds the Data (M2) section and the db/search commands
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Data (M2)
+
+Everything is stored in one SQLite file, `assistant.db`, in the data folder. It is created and upgraded
+automatically (a backup is saved in `backups\` first). Link rules, conflict rules, history and how long
+data is kept are explained in plain terms in `docs/data-rules.md`.
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py db status       # database version and record counts
+.\.venv\Scripts\python.exe src\main.py db migrate 1    # go back to schema version 1 (db migrate = latest)
+.\.venv\Scripts\python.exe src\main.py db retention    # what the next clean-up would remove
+.\.venv\Scripts\python.exe src\main.py db purge        # run the clean-up now
+.\.venv\Scripts\python.exe src\main.py search ghee     # full-text search in notes, tasks, messages
+```
+
+`trash_days` (default 30) and `history_days` (default 365) are settings like the others and change live.
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. Copy
+`.env.example` to `.env` to start.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Design: `docs/M1-design-note.md`, `docs/data-rules.md`. Plans and decisions: `docs/M1-plan.md`, `docs/M2-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.02: docs/M2-plan.md - NEW, 24 lines. the one-page M2 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile 'docs/M2-plan.md' @'
+# M2 plan (written before coding)
+
+**Goal:** lasting SQLite storage for everything the assistant remembers, with history, search and
+retention rules, behind one interface (`Store`) the rest of the system uses.
+
+## Risks
+- A crash or power cut in the middle of a write leaves broken or half-written data.
+- An upgrade changes the data's shape and yesterday's data no longer loads (or a downgrade loses it).
+- Two writers (a background job and a request) silently overwrite each other's change.
+- Deleting one record silently deletes (or keeps) linked records the user did not expect.
+- Clean-up rules deleting something the user still wanted; tests touching real user data.
+
+## Assumptions
+- One user, one machine, one database file in the data folder (`assistant.db`).
+- Python's built-in `sqlite3` is enough: no ORM, no new packages (SQLite 3.45 ships with Python 3.12).
+- Messages are only added, never edited, so they need no history; every other record has one.
+
+## Not clear from the brief (decided, see gap-log.md)
+- What happens to linked items on delete, which edit wins, how long history and the trash are kept,
+  and whether search should cover old versions (it can: `search_history`).
+
+## Done when
+- Every deliverable and every scenario step (battery dies, upgrade, project delete, note from three
+  months ago, two writers, year-old scrap) has a passing test, and the M1 tests still pass.
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote docs/M2-plan.md
+
+--- STEP 4.03: docs/data-rules.md - NEW, 47 lines. plain-language rules: storage, migrations, links, history, conflicts, retention, search
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'docs/data-rules.md' @'
+# Data rules (M2) - how stored data behaves
+
+## Storage
+One SQLite file: `<data folder>/assistant.db`. Every change runs in one transaction (all or nothing).
+WAL mode and `synchronous=FULL` mean a committed change survives a crash or power cut, and an
+unfinished one is rolled back as if it never started. Times are stored in UTC and must include a time zone.
+What is stored: projects, tasks, events, notes, conversations and their messages, workflows, memories.
+
+## Schema versions (migrations)
+The schema version is in `PRAGMA user_version`. On start-up the database is upgraded automatically;
+a copy is saved in `<data folder>/backups` first (newest 5 kept). Each step is one transaction.
+`python src\main.py db migrate 1` goes back to version 1. Version 2 converted the task `done` flag
+to `status` (open / done / cancelled), history included. Going back turns `cancelled` into not done,
+the only information that cannot be kept. A database from a newer program is refused, untouched.
+
+## Links between records
+| When you delete | What happens |
+|---|---|
+| a project | it and its tasks go to the trash together (restoring the project restores them); its notes and events stay, and lose the link when the trash is emptied |
+| a conversation | its messages are hidden with it (also from search) and removed with it |
+| a task, event, note, workflow, memory | only that record goes to the trash |
+`delete_preview()` (and `delete()`'s return value) lists exactly what is affected, before anything happens.
+
+## History and restore
+Every create, update, delete and restore saves a full copy of the record as a new version.
+`restore_version()` makes an old version current again; that is itself a new version, so it can be undone.
+`search_history()` finds text in old versions, e.g. something written months ago and later rewritten.
+
+## Two writers on the same record
+A writer passes the version it read (`expected_version`). If the record changed meanwhile:
+- changes to **different fields** are merged automatically (nobody's change is lost);
+- if both changed **the same field** to different values, `ConflictError` is raised with both values
+  and nothing is saved, so the user (or the caller) decides. No silent "last writer wins".
+Writes take the database write lock first (`BEGIN IMMEDIATE`), so the read-compare-write cannot interleave.
+A write without `expected_version` simply applies (and is still in the history).
+
+## How long data is kept (plain terms)
+1. Deleted things stay in the trash for `trash_days` (default 30), then are removed for good, history included.
+2. Old versions are kept for `history_days` (default 365); the newest 10 versions of anything always stay.
+3. Memories with an expiry date are removed when it passes.
+4. Empty conversations older than `trash_days` are removed as scraps.
+5. Everything else is kept until you delete it.
+The clean-up runs when the service starts, or with `db purge`. `db retention` shows what it would remove.
+
+## Search
+Full-text search (SQLite FTS5) over notes (title, body), tasks (title, notes) and messages. Accents are
+ignored and words match by prefix (`espr` finds `espresso`). Deleted records are not found.
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote docs/data-rules.md
+
+--- STEP 4.04: docs/gap-log.md - CHANGED (replaces the old file), 19 lines. adds the M2 decisions (rows 10-15)
+#>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+| 10 | Database tooling | Python's built-in `sqlite3` and a small migration list (up and down) - no ORM or new packages needed |
+| 11 | Delete behaviour | trash first (soft delete); a project's tasks go with it, its notes and events are only unlinked (docs/data-rules.md) |
+| 12 | Two writers on one record | merge changes to different fields; same field -> `ConflictError` with both values, nothing lost |
+| 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
+| 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
+| 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+'@
+#<<<<< END STEP 4.04 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.05: src/assistant/app.py - CHANGED (replaces the old file), 187 lines. opens/upgrades the database at start-up, runs the clean-up, adds db and search commands, refuses a port already in use
+#>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import db, logs, retention
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import Settings, SettingsError, SettingsManager
+from .store import KINDS, Store
+
+log = logging.getLogger("assistant")
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Refuses a port that another program already uses (Windows would otherwise share it silently)."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    add_secret(settings.api_token.value)
+    add_secret(settings.llm_api_key.value)
+
+
+def _open_store(s: Settings) -> Store:
+    """Open the database (created or upgraded automatically, with a backup first)."""
+    return Store.open(s.data_dir)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        store = _open_store(s)
+        with OBSERVER.step("retention.purge"):
+            removed = retention.purge(store, manager.settings.trash_days, manager.settings.history_days)
+        log.info(
+            "database ready (version %s); clean-up removed: %s", db.current_version(store.conn), removed or "nothing"
+        )
+        try:
+            server = LocalServer((s.host, s.port), HealthHandler)
+        except OSError as exc:
+            log.error(
+                "port %s is already in use by another program (%s). Stop that program or use --set port=9000",
+                s.port,
+                exc,
+            )
+            store.close()
+            return 2
+        manager.watch()
+        log.info("listening on http://127.0.0.1:%s (Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            log.info("stopping")
+        finally:
+            manager.stop()
+            server.server_close()
+            store.close()
+    return 0
+
+
+def _db_command(words: list[str], s: Settings) -> int:
+    """db status | db migrate [VERSION] | db retention | db purge | search WORDS..."""
+    OBSERVER.configure(s.data_dir)
+    with OBSERVER.run("search" if words[0] == "search" else " ".join(words[:2])):  # never the search text
+        if words[:2] == ["db", "status"]:
+            conn = db.connect(s.data_dir / "assistant.db")
+            print(
+                f"database : {s.data_dir / 'assistant.db'}\nversion  : {db.current_version(conn)} (latest {db.LATEST})"
+            )
+            if db.current_version(conn) >= 1:
+                for kind, spec in KINDS.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {spec.table} WHERE deleted_at IS NULL").fetchone()[0]
+                    print(f"{kind:13}: {count}")
+            conn.close()
+        elif words[:2] == ["db", "migrate"] and len(words) <= 3:
+            conn = db.connect(s.data_dir / "assistant.db")
+            target = int(words[2]) if len(words) == 3 else db.LATEST
+            steps = db.migrate(conn, target, backup_dir=s.data_dir / "backups")
+            print("\n".join(steps) or f"already at version {target}")
+            conn.close()
+        elif words in (["db", "retention"], ["db", "purge"]):
+            store = _open_store(s)
+            if words[1] == "retention":
+                items = retention.preview(store, s.trash_days, s.history_days)
+                for item in items:
+                    print(f"{item['kind']:13} {item['id']}  - {item['reason']}")
+                print(f"{len(items)} item(s) would be removed by the next clean-up")
+            else:
+                print(f"removed: {retention.purge(store, s.trash_days, s.history_days) or 'nothing'}")
+            store.close()
+        elif words[0] == "search" and len(words) > 1:
+            store = _open_store(s)
+            for hit in store.search(" ".join(words[1:])):
+                print(f"{hit['kind']:8} {hit['record_id']}  {hit['title']}  {hit['snippet']}")
+            store.close()
+        else:
+            return -1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="*",
+        help="serve (default) | config check | config show | runs list | db status | db migrate [VERSION] | "
+        "db retention | db purge | search WORDS",
+    )
+    args = parser.parse_args(argv)
+    words = args.command or ["serve"]
+    command = " ".join(words)
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:10} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    elif words[0] in ("db", "search"):
+        try:
+            if _db_command(words, s) == 0:
+                return 0
+        except (db.DatabaseError, ValueError) as exc:
+            print(f"Database problem: {exc}", file=sys.stderr)
+            return 2
+        parser.error(f"unknown command {command!r}")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+'@
+#<<<<< END STEP 4.05 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.06: src/assistant/db.py - NEW, 152 lines. SQLite connection, transactions, versioned migrations up and down, backups
+#>>>>> BEGIN STEP 4.06 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/db.py' @'
+"""SQLite database: connection, transactions and versioned schema migrations (up and down).
+
+The schema version lives in PRAGMA user_version. Each migration runs in one transaction, so a
+crash or power cut leaves the database at the old or the new version, never in between.
+A copy of the database is saved in <data_dir>/backups before any version change.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+KEEP_BACKUPS = 5
+_COMMON = "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, deleted_at TEXT"
+
+
+class DatabaseError(RuntimeError):
+    """The database cannot be used as it is; the message says why and what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    up: str
+    down: str
+
+
+MIGRATIONS = [
+    Migration(
+        1,
+        "initial tables",
+        f"""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, {_COMMON});
+CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT, done INTEGER NOT NULL DEFAULT 0, {_COMMON});
+CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', {_COMMON});
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE messages (id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')), content TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL DEFAULT '{{}}', {_COMMON});
+CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at TEXT, {_COMMON});
+CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, op TEXT NOT NULL, data TEXT NOT NULL, changed_at TEXT NOT NULL);
+CREATE INDEX history_record ON history (kind, record_id, version);
+CREATE INDEX tasks_project ON tasks (project_id);
+CREATE INDEX events_project ON events (project_id);
+CREATE INDEX notes_project ON notes (project_id);
+CREATE INDEX messages_conversation ON messages (conversation_id);
+CREATE VIRTUAL TABLE search_index USING fts5(kind UNINDEXED, record_id UNINDEXED, title, body,
+    tokenize = 'unicode61 remove_diacritics 2');
+""",
+        """
+DROP TABLE search_index; DROP TABLE history; DROP TABLE memories; DROP TABLE workflows; DROP TABLE messages;
+DROP TABLE conversations; DROP TABLE notes; DROP TABLE events; DROP TABLE tasks; DROP TABLE projects;
+""",
+    ),
+    Migration(
+        2,
+        "tasks: done flag becomes status (open / done / cancelled), existing data converted",
+        """
+ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled'));
+UPDATE tasks SET status = CASE WHEN done THEN 'done' ELSE 'open' END;
+ALTER TABLE tasks DROP COLUMN done;
+UPDATE history SET data = json_set(json_remove(data, '$.done'), '$.status',
+    CASE WHEN json_extract(data, '$.done') THEN 'done' ELSE 'open' END) WHERE kind = 'task';
+""",
+        """
+ALTER TABLE tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET done = (status = 'done');
+ALTER TABLE tasks DROP COLUMN status;
+UPDATE history SET data = json_set(json_remove(data, '$.status'), '$.done',
+    json_extract(data, '$.status') = 'done') WHERE kind = 'task';
+""",
+    ),
+]
+LATEST = MIGRATIONS[-1].version
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    """Open the database with the settings every connection needs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # enforce the link rules
+    conn.execute("PRAGMA journal_mode = WAL")  # readers never block the writer; crash-safe
+    conn.execute("PRAGMA synchronous = FULL")  # a committed change survives a power cut
+    conn.execute("PRAGMA busy_timeout = 10000")  # a second writer waits instead of failing
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """All or nothing: commit at the end, roll back on any error (or a crash)."""
+    conn.execute("BEGIN IMMEDIATE")  # take the write lock now, so read-check-write is safe
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def backup(conn: sqlite3.Connection, folder: Path, label: str) -> Path:
+    """Copy the whole database to folder; keep only the newest KEEP_BACKUPS copies."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"assistant-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{label}.db"
+    with sqlite3.connect(target) as copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("assistant-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink()
+    return target
+
+
+def migrate(conn: sqlite3.Connection, target: int = LATEST, backup_dir: Path | None = None) -> list[str]:
+    """Move the schema to version target (up or down), one step per transaction. Returns what was done."""
+    current = current_version(conn)
+    if current > LATEST:
+        raise DatabaseError(
+            f"the database is at version {current}, but this program only knows up to version {LATEST}. "
+            "Use a newer version of the program; nothing was changed."
+        )
+    if not 0 <= target <= LATEST:
+        raise DatabaseError(f"unknown database version {target}; valid versions are 0 to {LATEST}")
+    if current != target and current > 0 and backup_dir is not None:
+        backup(conn, backup_dir, f"v{current}")
+    done = []
+    steps = MIGRATIONS[current:target] if target > current else reversed(MIGRATIONS[target:current])
+    for step in steps:
+        sql, new = (step.up, step.version) if target > current else (step.down, step.version - 1)
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {new};\nCOMMIT;")
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise DatabaseError(f"migration to version {new} failed and was undone: {exc}") from exc
+        done.append(f"{'up' if target > current else 'down'} to version {new}: {step.name}")
+    return done
+'@
+#<<<<< END STEP 4.06 <<<<< copy up to the line above
+You should see:    wrote src/assistant/db.py
+
+--- STEP 4.07: src/assistant/retention.py - NEW, 95 lines. how long data is kept: trash, history, expired memories, scraps
+#>>>>> BEGIN STEP 4.07 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/retention.py' @'
+"""How long data is kept. Plain-language rules (also in docs/data-rules.md):
+
+1. Trash: anything you delete stays in the trash for `trash_days` (default 30), then it is
+   removed for good, together with its history. A deleted project takes its tasks with it;
+   its notes and events are kept and simply lose the link to the project.
+2. History: old versions are kept for `history_days` (default 365). The newest 10 versions
+   of every record are always kept, however old.
+3. Memories with an expiry date are removed once that date has passed.
+4. Empty conversations (no messages) older than `trash_days` are removed as scraps.
+Everything else (projects, tasks, notes, events, workflows, conversations with messages)
+is kept until you delete it. preview() shows what the next clean-up would remove.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import db
+from .store import KINDS, Store
+
+KEEP_VERSIONS = 10
+
+
+def _rules(trash_days: int, history_days: int, now: datetime) -> list[tuple[str, str, str, tuple[Any, ...]]]:
+    trash_cutoff = (now - timedelta(days=trash_days)).isoformat()
+    history_cutoff = (now - timedelta(days=history_days)).isoformat()
+    rules = [
+        (f"in the trash for more than {trash_days} days", kind, "deleted_at < ?", (trash_cutoff,)) for kind in KINDS
+    ]
+    rules.append(("expired memory", "memory", "expires_at < ? AND deleted_at IS NULL", (now.isoformat(),)))
+    rules.append(
+        (
+            f"empty conversation older than {trash_days} days",
+            "conversation",
+            "created_at < ? AND deleted_at IS NULL AND id NOT IN (SELECT conversation_id FROM messages)",
+            (trash_cutoff,),
+        )
+    )
+    rules.append(("old history", "history", "changed_at < ?", (history_cutoff,)))
+    return rules
+
+
+_OLD_VERSIONS = (
+    "SELECT id FROM history WHERE changed_at < ? AND id NOT IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+    f"(PARTITION BY kind, record_id ORDER BY version DESC) AS n FROM history) WHERE n <= {KEEP_VERSIONS})"
+)
+
+
+def preview(store: Store, trash_days: int, history_days: int) -> list[dict[str, Any]]:
+    """Everything the next clean-up would remove, with the rule that removes it."""
+    found = []
+    for reason, kind, where, args in _rules(trash_days, history_days, store.clock()):
+        if kind == "history":
+            n = len(store.conn.execute(_OLD_VERSIONS, args).fetchall())
+            if n:
+                found.append({"reason": reason, "kind": "history", "id": f"{n} old versions"})
+            continue
+        for row in store.conn.execute(f"SELECT id FROM {KINDS[kind].table} WHERE {where}", args):
+            found.append({"reason": reason, "kind": kind, "id": row["id"]})
+    return found
+
+
+def purge(store: Store, trash_days: int, history_days: int) -> dict[str, int]:
+    """Apply the rules in one transaction (all or nothing). Returns how many items went, per kind."""
+    removed: dict[str, int] = {}
+    with store._lock, db.transaction(store.conn):
+        for _, kind, where, args in _rules(trash_days, history_days, store.clock()):
+            if kind == "history":
+                ids = [r[0] for r in store.conn.execute(_OLD_VERSIONS, args)]
+                store.conn.executemany("DELETE FROM history WHERE id = ?", [(i,) for i in ids])
+                if ids:
+                    removed["history"] = len(ids)
+                continue
+            table = KINDS[kind].table
+            ids = [r[0] for r in store.conn.execute(f"SELECT id FROM {table} WHERE {where}", args)]
+            for record_id in ids:
+                if kind == "conversation":
+                    for (msg,) in store.conn.execute("SELECT id FROM messages WHERE conversation_id = ?", (record_id,)):
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'message' AND record_id = ?", (msg,))
+                if kind == "project":  # tasks go with their project (ON DELETE CASCADE): forget them too
+                    tasks = [
+                        r[0] for r in store.conn.execute("SELECT id FROM tasks WHERE project_id = ?", (record_id,))
+                    ]
+                    if tasks:
+                        removed["task"] = removed.get("task", 0) + len(tasks)
+                    for task in tasks:
+                        store.conn.execute("DELETE FROM history WHERE kind = 'task' AND record_id = ?", (task,))
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'task' AND record_id = ?", (task,))
+                store.conn.execute(f"DELETE FROM {table} WHERE id = ?", (record_id,))
+                store.conn.execute("DELETE FROM history WHERE kind = ? AND record_id = ?", (kind, record_id))
+                store.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+            if ids:
+                removed[kind] = removed.get(kind, 0) + len(ids)
+    return removed
+'@
+#<<<<< END STEP 4.07 <<<<< copy up to the line above
+You should see:    wrote src/assistant/retention.py
+
+--- STEP 4.08: src/assistant/settings.py - CHANGED (replaces the old file), 232 lines. adds the trash_days and history_days settings
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token, llm_api_key) are accepted only from .env or the environment.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key"})
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+WHOLE_NUMBERS = {"port": (1, 65535), "trash_days": (1, 3650), "history_days": (1, 36500)}
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+    trash_days: int = 30  # deleted records stay restorable this long (M2 retention)
+    history_days: int = 365  # old versions are kept this long (the newest 10 always stay)
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _convert(name: str, value: object) -> object:
+    if name in WHOLE_NUMBERS:
+        low, high = WHOLE_NUMBERS[name]
+        try:
+            number = int(str(value))
+        except ValueError:
+            number = low - 1
+        if isinstance(value, bool) or not low <= number <= high:
+            raise ValueError(f"must be a whole number from {low} to {high}")
+        return number
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.09: src/assistant/store.py - NEW, 340 lines. the data-access layer: records, link rules, search, history/restore, conflict merge
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/store.py' @'
+"""Data-access layer: the only part of the assistant that knows how records are stored.
+
+Every change runs in one transaction and writes a history entry, so any earlier state can be
+restored. Deleting moves a record to the trash (soft delete); retention.py empties the trash.
+Records are plain dicts; times are stored in UTC. The rules are explained in docs/data-rules.md.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import db
+from .observe import OBSERVER
+
+
+class NotFoundError(LookupError):
+    pass
+
+
+class ConflictError(RuntimeError):
+    """Two writers changed the same field. Nothing was saved; both values are attached."""
+
+    def __init__(self, kind: str, record_id: str, fields: dict[str, tuple[Any, Any]], current: dict[str, Any]):
+        self.fields, self.current = fields, current
+        super().__init__(f"{kind} {record_id}: changed by someone else meanwhile: {', '.join(sorted(fields))}")
+
+
+@dataclass(frozen=True)
+class Kind:
+    table: str
+    fields: tuple[str, ...]
+    required: tuple[str, ...] = ()
+    times: tuple[str, ...] = ()
+    json: tuple[str, ...] = ()
+    search: tuple[str, str] | None = None  # (title field, body field) put in the full-text index
+    choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+ROLES = ("user", "assistant", "system", "tool")
+KINDS = {
+    "project": Kind("projects", ("name",), required=("name",)),
+    "task": Kind(
+        "tasks",
+        ("project_id", "title", "notes", "due_at", "status"),
+        required=("title",),
+        times=("due_at",),
+        search=("title", "notes"),
+        choices={"status": ("open", "done", "cancelled")},
+    ),
+    "event": Kind(
+        "events",
+        ("project_id", "title", "start_at", "end_at", "location"),
+        required=("title", "start_at", "end_at"),
+        times=("start_at", "end_at"),
+    ),
+    "note": Kind(
+        "notes", ("project_id", "title", "body", "tags"), required=("title",), json=("tags",), search=("title", "body")
+    ),
+    "conversation": Kind("conversations", ("title",)),
+    "workflow": Kind("workflows", ("name", "definition"), required=("name",), json=("definition",)),
+    "memory": Kind("memories", ("content", "expires_at"), required=("content",), times=("expires_at",)),
+}
+
+
+def _utc(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    moment = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(moment, datetime) or moment.tzinfo is None:
+        raise ValueError(f"{name} must be a date-time with a time zone, e.g. 2026-12-16T23:30:00+05:30")
+    return moment.astimezone(UTC).isoformat()
+
+
+class Store:
+    """Open with Store.open(data_dir): creates or upgrades the database (with a backup first)."""
+
+    def __init__(self, conn: sqlite3.Connection, clock: Callable[[], datetime] | None = None) -> None:
+        self.conn = conn
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self._lock = threading.RLock()  # one write at a time per Store, even across threads
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        with self._lock, db.transaction(self.conn):
+            yield
+
+    @classmethod
+    def open(cls, data_dir: Path, clock: Callable[[], datetime] | None = None) -> Store:
+        conn = db.connect(data_dir / "assistant.db")
+        for step in db.migrate(conn, backup_dir=data_dir / "backups"):
+            OBSERVER.record("db.migrate", step=step)
+        return cls(conn, clock)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ------------------------------------------------------------------ helpers
+    def _now(self) -> str:
+        return self.clock().astimezone(UTC).isoformat()
+
+    def _kind(self, kind: str) -> Kind:
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind!r}; known kinds: {', '.join(KINDS)}")
+        return KINDS[kind]
+
+    def _clean(self, kind: str, values: dict[str, Any], creating: bool) -> dict[str, Any]:
+        spec = self._kind(kind)
+        unknown = set(values) - set(spec.fields)
+        if unknown:
+            raise ValueError(f"unknown field(s) for {kind}: {', '.join(sorted(unknown))}")
+        missing = [f for f in spec.required if creating and not values.get(f)]
+        if missing or any(f in values and not values[f] for f in spec.required):
+            raise ValueError(f"{kind} needs a non-empty value for: {', '.join(spec.required)}")
+        clean = dict(values)
+        for name in spec.times:
+            if name in clean:
+                clean[name] = _utc(clean[name], name)
+        for name in spec.json:
+            if name in clean:
+                clean[name] = json.dumps(clean[name], ensure_ascii=False)
+        for name, allowed in spec.choices.items():
+            if name in clean and clean[name] not in allowed:
+                raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+        return clean
+
+    def _out(self, kind: str, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        record = dict(row)
+        for name in KINDS[kind].json:
+            if name in record:
+                record[name] = json.loads(record[name])
+        return record
+
+    def _row(self, kind: str, record_id: str, deleted: bool = False) -> dict[str, Any]:
+        row = self.conn.execute(f"SELECT * FROM {self._kind(kind).table} WHERE id = ?", (record_id,)).fetchone()
+        if row is None or (row["deleted_at"] is not None) != deleted:
+            raise NotFoundError(f"{kind} {record_id} not found" + (" in the trash" if deleted else ""))
+        return self._out(kind, row)
+
+    def _log(self, kind: str, record: dict[str, Any], op: str) -> None:
+        self.conn.execute(
+            "INSERT INTO history (kind, record_id, version, op, data, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, record["id"], record["version"], op, json.dumps(record, ensure_ascii=False), self._now()),
+        )
+
+    def _index(self, kind: str, record_id: str, title: str = "", body: str = "", add: bool = True) -> None:
+        self.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+        if add:
+            self.conn.execute("INSERT INTO search_index VALUES (?, ?, ?, ?)", (kind, record_id, title, body))
+
+    def _reindex(self, kind: str, record: dict[str, Any]) -> None:
+        spec = KINDS[kind]
+        if spec.search:
+            title, body = spec.search
+            self._index(kind, record["id"], record[title], record[body], add=record["deleted_at"] is None)
+        if kind == "conversation":  # messages are searchable only while their conversation is not deleted
+            for msg in self.conn.execute("SELECT id, content FROM messages WHERE conversation_id = ?", (record["id"],)):
+                self._index("message", msg["id"], "", msg["content"], add=record["deleted_at"] is None)
+
+    def _save(self, kind: str, record_id: str, values: dict[str, Any], op: str) -> dict[str, Any]:
+        sets = ", ".join(f"{name} = ?" for name in values)
+        self.conn.execute(
+            f"UPDATE {KINDS[kind].table} SET {sets}, version = version + 1, updated_at = ? WHERE id = ?",
+            (*values.values(), self._now(), record_id),
+        )
+        record = self._out(
+            kind, self.conn.execute(f"SELECT * FROM {KINDS[kind].table} WHERE id = ?", (record_id,)).fetchone()
+        )
+        self._log(kind, record, op)
+        self._reindex(kind, record)
+        return record
+
+    # ------------------------------------------------------------------ records
+    def create(self, kind: str, **values: Any) -> dict[str, Any]:
+        clean = self._clean(kind, values, creating=True)
+        now, record_id = self._now(), uuid.uuid4().hex
+        if kind == "event" and clean["end_at"] < clean["start_at"]:
+            raise ValueError("an event cannot end before it starts")
+        with self._tx():
+            cols = ["id", *clean, "created_at", "updated_at"]
+            self.conn.execute(
+                f"INSERT INTO {KINDS[kind].table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                (record_id, *clean.values(), now, now),
+            )
+            record = self._row(kind, record_id)
+            self._log(kind, record, "create")
+            self._reindex(kind, record)
+        return record
+
+    def get(self, kind: str, record_id: str) -> dict[str, Any]:
+        return self._row(kind, record_id)
+
+    def list(self, kind: str, trash: bool = False, **filters: Any) -> list[dict[str, Any]]:
+        spec = self._kind(kind)
+        where = ["deleted_at IS NOT NULL" if trash else "deleted_at IS NULL"]
+        for name in filters:
+            if name not in spec.fields:
+                raise ValueError(f"cannot filter {kind} by {name!r}")
+            where.append(f"{name} = ?")
+        sql = f"SELECT * FROM {spec.table} WHERE {' AND '.join(where)} ORDER BY created_at"
+        return [self._out(kind, row) for row in self.conn.execute(sql, tuple(filters.values()))]
+
+    def update(self, kind: str, record_id: str, expected_version: int | None = None, **changes: Any) -> dict[str, Any]:
+        """Change some fields. Pass expected_version (the version you read) to detect other writers:
+        their changes to OTHER fields are kept and merged with yours; if they changed the SAME
+        field to a different value, ConflictError is raised and nothing is saved."""
+        clean = self._clean(kind, changes, creating=False)
+        with self._tx():
+            current = self._row(kind, record_id)
+            if expected_version is not None and expected_version != current["version"]:
+                base = self.version(kind, record_id, expected_version)
+                mine = self._out(kind, clean)
+                clashes = {
+                    f: (mine[f], current[f]) for f in clean if current[f] != base.get(f) and current[f] != mine[f]
+                }
+                if clashes:
+                    raise ConflictError(kind, record_id, clashes, current)
+            merged = {**current, **self._out(kind, clean)}
+            if kind == "event" and merged["end_at"] < merged["start_at"]:
+                raise ValueError("an event cannot end before it starts")
+            return self._save(kind, record_id, clean, "update")
+
+    # ------------------------------------------------------------------ delete, trash, links
+    def delete_preview(self, kind: str, record_id: str) -> dict[str, dict[str, int]]:
+        """What a delete would do, in plain counts - to show the user before deleting."""
+        self._row(kind, record_id)
+        trash, unlink = {kind: 1}, {}
+        if kind == "project":
+            for linked, rule in (("task", trash), ("note", unlink), ("event", unlink)):
+                n = self.conn.execute(
+                    f"SELECT COUNT(*) FROM {KINDS[linked].table} WHERE project_id = ? AND deleted_at IS NULL",
+                    (record_id,),
+                ).fetchone()[0]
+                if n:
+                    rule[linked] = n
+        if kind == "conversation":
+            trash["message"] = self.conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (record_id,)
+            ).fetchone()[0]
+        return {"moved to trash": trash, "kept, unlinked when the trash is emptied": unlink}
+
+    def delete(self, kind: str, record_id: str) -> dict[str, dict[str, int]]:
+        """Move to the trash (restorable until retention empties it). Returns what was affected."""
+        preview = self.delete_preview(kind, record_id)
+        stamp = self._now()
+        with self._tx():
+            self._save(kind, record_id, {"deleted_at": stamp}, "delete")
+            if kind == "project":  # a project's tasks belong to it and go to the trash with it
+                for task in self.list("task", project_id=record_id):
+                    self._save("task", task["id"], {"deleted_at": stamp}, "delete")
+        return preview
+
+    def restore(self, kind: str, record_id: str) -> dict[str, Any]:
+        """Bring a record back from the trash (with the project's tasks that were deleted with it)."""
+        with self._tx():
+            stamp = self._row(kind, record_id, deleted=True)["deleted_at"]
+            record = self._save(kind, record_id, {"deleted_at": None}, "restore")
+            if kind == "project":
+                for task in self.list("task", trash=True, project_id=record_id):
+                    if task["deleted_at"] == stamp:
+                        self._save("task", task["id"], {"deleted_at": None}, "restore")
+        return record
+
+    # ------------------------------------------------------------------ messages
+    def add_message(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of: {', '.join(ROLES)}")
+        with self._tx():
+            self._row("conversation", conversation_id)
+            msg = {
+                "id": uuid.uuid4().hex,
+                "conversation_id": conversation_id,
+                "role": role,
+                "content": content,
+                "created_at": self._now(),
+            }
+            self.conn.execute("INSERT INTO messages VALUES (:id, :conversation_id, :role, :content, :created_at)", msg)
+            self._index("message", msg["id"], "", content)
+        return msg
+
+    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid"
+        return [dict(row) for row in self.conn.execute(sql, (conversation_id,))]
+
+    # ------------------------------------------------------------------ history
+    def history(self, kind: str, record_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT version, op, changed_at, data FROM history WHERE kind = ? AND record_id = ? ORDER BY version",
+            (kind, record_id),
+        )
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT data FROM history WHERE kind = ? AND record_id = ? AND version = ?", (kind, record_id, version)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"{kind} {record_id} has no saved version {version} (it may have expired)")
+        return json.loads(row["data"])
+
+    def restore_version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        """Make an earlier version current again. This is a new change, so it can be undone too."""
+        old = self.version(kind, record_id, version)
+        values = {f: old[f] for f in KINDS[kind].fields if f in old}
+        with self._tx():
+            self._row(kind, record_id)
+            return self._save(kind, record_id, self._clean(kind, values, creating=False), "restore")
+
+    # ------------------------------------------------------------------ search
+    def search(self, text: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Full-text search across notes, tasks and messages (prefix match, accents ignored)."""
+        words = text.replace('"', " ").split()
+        if not words:
+            return []
+        query = " ".join(f'"{w}"*' for w in words)
+        sql = (
+            "SELECT kind, record_id, title, snippet(search_index, 3, '[', ']', '...', 12) AS snippet "
+            "FROM search_index WHERE search_index MATCH ? ORDER BY bm25(search_index) LIMIT ?"
+        )
+        try:
+            return [dict(row) for row in self.conn.execute(sql, (query, limit))]
+        except sqlite3.OperationalError:  # only punctuation, nothing to look for
+            return []
+
+    def search_history(self, text: str, kind: str = "note") -> list[dict[str, Any]]:
+        """Find OLD versions containing text - e.g. something that was later rewritten."""
+        rows = self.conn.execute(
+            "SELECT record_id, version, changed_at, data FROM history WHERE kind = ? AND instr(lower(data), lower(?)) "
+            "ORDER BY changed_at DESC",
+            (kind, json.dumps(text, ensure_ascii=False)[1:-1]),
+        )
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote src/assistant/store.py
+
+--- STEP 4.10: tests/test_app.py - CHANGED (replaces the old file), 88 lines. adds tests for db/search commands, busy port, and that tests never use real data
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_app.py' @'
+import json
+import threading
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from assistant.app import HealthHandler, main
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("path", ["/health", "/", "/anything?token=abc"])
+def test_every_get_returns_status_ok(path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}{path}", timeout=5) as resp:
+            assert resp.status == 200 and json.loads(resp.read()) == {"status": "ok"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_config_check_ok_and_typo_exit_codes(isolated, capsys):
+    assert main(["config", "check"]) == 0 and "Configuration OK" in capsys.readouterr().out
+    isolated["config"].write_text('log_levle = "DEBUG"\n')
+    assert main(["config", "check"]) == 2
+    assert "did you mean 'log_level'" in capsys.readouterr().err
+
+
+def test_config_show_masks_secrets_and_set_overrides(monkeypatch, capsys):
+    monkeypatch.setenv("ASSISTANT_LLM_API_KEY", "sk-live-0123456789")
+    assert main(["--set", "port=9001", "config", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "sk-live-0123456789" not in out and "9001" in out and "from --set" in out
+
+
+def test_main_py_keeps_the_baseline_entry_point():
+    source = (ROOT / "src" / "main.py").read_text(encoding="utf-8")
+    assert "HealthHandler" in source and "PORT" in source
+
+
+def test_gitignore_keeps_secrets_and_local_data_out():
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+    for entry in (".env", "config.toml", "data/", "logs/", "observability/", ".venv/"):
+        assert entry in ignored
+
+
+def test_tests_never_use_the_real_data_folder(isolated):
+    from assistant.settings import load
+
+    assert load()[0].data_dir == isolated["data"]  # a temporary folder created for this test
+
+
+def test_db_and_search_commands(isolated, capsys):
+    assert main(["db", "status"]) == 0 and "version  : 0" in capsys.readouterr().out
+    assert main(["db", "migrate"]) == 0 and "up to version 2" in capsys.readouterr().out
+    assert main(["db", "migrate", "1"]) == 0 and "down to version 1" in capsys.readouterr().out
+    assert main(["db", "migrate", "7"]) == 2 and "unknown database version" in capsys.readouterr().err
+    assert main(["db", "retention"]) == 0 and "0 item(s)" in capsys.readouterr().out  # upgrades to 2 first
+    assert main(["search", "anything"]) == 0
+    assert list((isolated["data"] / "backups").glob("*.db"))
+
+
+def test_search_words_are_not_stored_in_observability(isolated):
+    assert main(["search", "my-private-words"]) == 0
+    runs = (isolated["data"] / "observability").rglob("*.json*")
+    assert not any("my-private-words" in p.read_text(encoding="utf-8") for p in runs)
+
+
+def test_a_port_already_in_use_is_refused_with_a_clear_message(isolated, caplog):
+    import socket
+
+    from assistant.app import LocalServer
+
+    busy = socket.socket()
+    busy.bind(("127.0.0.1", 0))
+    busy.listen()
+    port = busy.getsockname()[1]
+    try:
+        assert main(["--set", f"port={port}", "--set", "host=127.0.0.1"]) == 2
+        assert "already in use by another program" in caplog.text
+    finally:
+        busy.close()
+    server = LocalServer(("127.0.0.1", port), HealthHandler)  # free again: works
+    server.server_close()
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote tests/test_app.py
+
+--- STEP 4.11: tests/test_db.py - NEW, 79 lines. tests: migrations up/down with data, failed migration undone, power cut
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_db.py' @'
+"""Schema migrations (up and down, with data), crash safety and version protection."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from assistant import db
+
+
+def _v1_task(conn, task_id, done):
+    conn.execute(
+        "INSERT INTO tasks (id, title, done, created_at, updated_at) VALUES (?, 'old task', ?, 'x', 'x')",
+        (task_id, done),
+    )
+    conn.execute(
+        "INSERT INTO history (kind, record_id, version, op, data, changed_at) VALUES ('task', ?, 1, 'create', ?, 'x')",
+        (task_id, f'{{"id": "{task_id}", "done": {done}}}'),
+    )
+
+
+def test_new_database_reaches_latest_version(tmp_path):
+    conn = db.connect(tmp_path / "a.db")
+    assert db.current_version(conn) == 0
+    assert len(db.migrate(conn)) == db.LATEST and db.current_version(conn) == db.LATEST
+
+
+def test_upgrade_converts_existing_data_and_downgrade_brings_it_back(tmp_path):
+    conn = db.connect(tmp_path / "a.db")
+    db.migrate(conn, 1)  # yesterday's release
+    _v1_task(conn, "t-done", 1)
+    _v1_task(conn, "t-open", 0)
+    db.migrate(conn, 2, backup_dir=tmp_path / "backups")  # today's release
+    status = dict(conn.execute("SELECT id, status FROM tasks").fetchall())
+    assert status == {"t-done": "done", "t-open": "open"}
+    old = conn.execute("SELECT data FROM history WHERE record_id = 't-done'").fetchone()[0]
+    assert json.loads(old) == {"id": "t-done", "status": "done"}  # history converted too
+    assert len(list((tmp_path / "backups").glob("*.db"))) == 1
+    db.migrate(conn, 1)  # going back
+    assert dict(conn.execute("SELECT id, done FROM tasks").fetchall()) == {"t-done": 1, "t-open": 0}
+
+
+def test_failed_migration_is_undone(tmp_path, monkeypatch):
+    conn = db.connect(tmp_path / "a.db")
+    db.migrate(conn, 1)
+    bad = db.Migration(2, "broken", "ALTER TABLE tasks ADD COLUMN x TEXT; THIS IS NOT SQL;", "")
+    monkeypatch.setattr(db, "MIGRATIONS", [db.MIGRATIONS[0], bad])
+    with pytest.raises(db.DatabaseError, match="undone"):
+        db.migrate(conn, 2)
+    assert db.current_version(conn) == 1
+    assert "x" not in [row[1] for row in conn.execute("PRAGMA table_info(tasks)")]
+
+
+def test_database_from_a_newer_program_is_refused_untouched(tmp_path):
+    conn = db.connect(tmp_path / "a.db")
+    conn.execute(f"PRAGMA user_version = {db.LATEST + 1}")
+    with pytest.raises(db.DatabaseError, match="newer version of the program"):
+        db.migrate(conn)
+    assert db.current_version(conn) == db.LATEST + 1
+
+
+def test_power_cut_in_the_middle_of_a_write_loses_nothing_committed(tmp_path):
+    path = tmp_path / "a.db"
+    conn = db.connect(path)
+    db.migrate(conn)
+    conn.execute("INSERT INTO projects VALUES ('kept', 'safe', 'x', 'x', 1, NULL)")
+    script = (
+        "import os, sys; sys.path.insert(0, sys.argv[2]); from assistant import db\n"
+        "c = db.connect(__import__('pathlib').Path(sys.argv[1])); c.execute('BEGIN IMMEDIATE')\n"
+        "c.execute(\"INSERT INTO projects VALUES ('half', 'lost', 'x', 'x', 1, NULL)\")\n"
+        "os._exit(1)  # the battery dies before COMMIT\n"
+    )
+    src = str(__import__("pathlib").Path(db.__file__).parents[1])
+    subprocess.run([sys.executable, "-c", script, str(path), src], check=False, timeout=60)
+    again = sqlite3.connect(path)
+    assert [r[0] for r in again.execute("SELECT id FROM projects")] == ["kept"]
+    assert again.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote tests/test_db.py
+
+--- STEP 4.12: tests/test_retention.py - NEW, 72 lines. tests: trash, history, expired memories, live data never removed
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_retention.py' @'
+"""Retention rules: what is removed, when, and that nothing else is touched."""
+
+from datetime import UTC, datetime, timedelta
+
+from assistant import retention
+from assistant.store import Store
+
+DAY0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class Clock:
+    def __init__(self):
+        self.now = DAY0
+
+    def __call__(self):
+        return self.now
+
+
+def test_trash_is_emptied_after_trash_days_with_link_rules(tmp_path):
+    clock = Clock()
+    s = Store.open(tmp_path, clock)
+    project = s.create("project", name="Old")
+    task = s.create("task", title="t", project_id=project["id"])
+    note = s.create("note", title="keep me", project_id=project["id"])
+    s.delete("project", project["id"])
+    clock.now = DAY0 + timedelta(days=29)
+    assert retention.purge(s, trash_days=30, history_days=365) == {}
+    clock.now = DAY0 + timedelta(days=31)
+    assert [i["kind"] for i in retention.preview(s, 30, 365)] == ["project", "task"]
+    assert retention.purge(s, trash_days=30, history_days=365) == {"project": 1, "task": 1}
+    assert s.get("note", note["id"])["project_id"] is None  # kept, link removed
+    assert s.history("task", task["id"]) == []  # deleted means gone, history too
+
+
+def test_old_history_goes_but_the_newest_ten_versions_stay(tmp_path):
+    clock = Clock()
+    s = Store.open(tmp_path, clock)
+    note = s.create("note", title="n", body="0")
+    for i in range(1, 15):
+        s.update("note", note["id"], body=str(i))
+    clock.now = DAY0 + timedelta(days=400)
+    assert retention.purge(s, 30, 365) == {"history": 5}
+    assert [h["version"] for h in s.history("note", note["id"])] == list(range(6, 16))
+
+
+def test_expired_memories_and_empty_old_conversations_are_removed(tmp_path):
+    clock = Clock()
+    s = Store.open(tmp_path, clock)
+    s.create("memory", content="temporary", expires_at=DAY0 + timedelta(days=7))
+    keep = s.create("memory", content="forever")
+    s.create("conversation", title="scrap")
+    used = s.create("conversation", title="real")
+    s.add_message(used["id"], "user", "hello")
+    clock.now = DAY0 + timedelta(days=40)
+    assert retention.purge(s, 30, 365) == {"memory": 1, "conversation": 1}
+    assert [m["id"] for m in s.list("memory")] == [keep["id"]]
+    assert [c["id"] for c in s.list("conversation")] == [used["id"]]
+
+
+def test_live_records_are_never_removed(tmp_path):
+    clock = Clock()
+    s = Store.open(tmp_path, clock)
+    for kind, values in [
+        ("project", {"name": "p"}),
+        ("task", {"title": "t"}),
+        ("note", {"title": "n"}),
+        ("event", {"title": "e", "start_at": DAY0, "end_at": DAY0}),
+        ("workflow", {"name": "w"}),
+    ]:
+        s.create(kind, **values)
+    clock.now = DAY0 + timedelta(days=3650)
+    assert retention.preview(s, 30, 365) == [] and retention.purge(s, 30, 365) == {}
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote tests/test_retention.py
+
+--- STEP 4.13: tests/test_store.py - NEW, 154 lines. tests: every kind, link rules, search, history, two writers, threads
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_store.py' @'
+"""Data-access layer: records, link rules, search, history, and two writers on one record."""
+
+import threading
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+
+from assistant.store import ConflictError, NotFoundError, Store
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store.open(tmp_path)
+    yield s
+    s.close()
+
+
+def test_every_kind_is_stored_and_read_back(store):
+    project = store.create("project", name="Home")
+    items = [
+        store.create("task", title="Pay bills", project_id=project["id"], due_at="2026-12-20T09:00:00+05:30"),
+        store.create("event", title="Flight", start_at="2026-12-16T23:30:00+05:30", end_at="2026-12-17T00:40:00+00:00"),
+        store.create("note", title="Ideas", body="caf" + chr(0xE9) + " " + chr(0x1F600), tags=["a", "b"]),
+        store.create("conversation", title="Chat"),
+        store.create("workflow", name="Morning", definition={"steps": ["weather", "agenda"]}),
+        store.create("memory", content="Likes tea"),
+    ]
+    for kind, item in zip(["task", "event", "note", "conversation", "workflow", "memory"], items, strict=True):
+        assert store.get(kind, item["id"]) == item and item["version"] == 1
+    assert items[0]["due_at"] == "2026-12-20T03:30:00+00:00"  # stored in UTC
+    assert store.get("note", items[2]["id"])["tags"] == ["a", "b"]
+
+
+def test_bad_input_is_rejected_with_a_clear_message(store):
+    with pytest.raises(ValueError, match="needs a non-empty value"):
+        store.create("task", title="")
+    with pytest.raises(ValueError, match="unknown field"):
+        store.create("note", title="x", colour="red")
+    with pytest.raises(ValueError, match="time zone"):
+        store.create("task", title="x", due_at="2026-12-20T09:00:00")
+    with pytest.raises(ValueError, match="end before it starts"):
+        store.create("event", title="x", start_at="2026-12-17T10:00:00+00:00", end_at="2026-12-17T09:00:00+00:00")
+    with pytest.raises(ValueError, match="status must be one of"):
+        store.create("task", title="x", status="maybe")
+
+
+def test_deleting_a_project_follows_the_link_rules(store):
+    project = store.create("project", name="Old project")
+    task = store.create("task", title="t", project_id=project["id"])
+    note = store.create("note", title="n", project_id=project["id"])
+    preview = store.delete_preview("project", project["id"])
+    assert preview == {
+        "moved to trash": {"project": 1, "task": 1},
+        "kept, unlinked when the trash is emptied": {"note": 1},
+    }
+    store.delete("project", project["id"])
+    assert store.list("task") == [] and store.get("note", note["id"])["project_id"] == project["id"]
+    store.restore("project", project["id"])
+    assert store.get("task", task["id"])["deleted_at"] is None
+
+
+def test_deleting_a_conversation_hides_its_messages_from_search(store):
+    chat = store.create("conversation", title="Trip")
+    store.add_message(chat["id"], "user", "book the ferry to Gokarna")
+    assert [h["kind"] for h in store.search("ferry")] == ["message"]
+    store.delete("conversation", chat["id"])
+    assert store.search("ferry") == []
+    store.restore("conversation", chat["id"])
+    assert len(store.search("ferry")) == 1 and len(store.messages(chat["id"])) == 1
+    with pytest.raises(ValueError, match="role"):
+        store.add_message(chat["id"], "robot", "hi")
+
+
+def test_full_text_search_across_notes_tasks_and_messages(store):
+    store.create("note", title="Recipe", body="Grandma's dal with jeera and ghee")
+    store.create("task", title="Buy ghee", notes="from the dairy")
+    chat = store.create("conversation")
+    store.add_message(chat["id"], "assistant", "Ghee is clarified butter")
+    store.create("note", title="Caf" + chr(0xE9) + " list", body="espresso")
+    assert sorted(h["kind"] for h in store.search("ghee")) == ["message", "note", "task"]
+    assert store.search("cafe")[0]["title"].startswith("Caf")  # accents ignored
+    assert len(store.search("espr")) == 1  # prefix match
+    assert store.search('"))*') == []  # odd input does not crash
+
+
+def test_history_and_restoring_an_earlier_version(store):
+    note = store.create("note", title="Plan", body="the useful idea")
+    store.update("note", note["id"], body="rewritten")
+    store.update("note", note["id"], body="rewritten again")
+    assert [h["op"] for h in store.history("note", note["id"])] == ["create", "update", "update"]
+    found = store.search_history("useful idea")
+    assert found[0]["record_id"] == note["id"] and found[0]["version"] == 1
+    restored = store.restore_version("note", note["id"], 1)
+    assert restored["body"] == "the useful idea" and restored["version"] == 4
+    assert store.search("useful")[0]["record_id"] == note["id"]
+
+
+def test_two_writers_changing_different_fields_are_merged(tmp_path):
+    a, b = Store.open(tmp_path), Store.open(tmp_path)  # e.g. a background job and an interactive request
+    note = a.create("note", title="Shopping", body="milk")
+    seen = a.get("note", note["id"])["version"]
+    b.update("note", note["id"], title="Shopping list")
+    merged = a.update("note", note["id"], expected_version=seen, body="milk, eggs")
+    assert (merged["title"], merged["body"], merged["version"]) == ("Shopping list", "milk, eggs", 3)
+
+
+def test_two_writers_changing_the_same_field_get_a_conflict_and_nothing_is_lost(tmp_path):
+    a, b = Store.open(tmp_path), Store.open(tmp_path)
+    note = a.create("note", title="Draft", body="v1")
+    b.update("note", note["id"], body="edited on the laptop")
+    with pytest.raises(ConflictError) as err:
+        a.update("note", note["id"], expected_version=1, body="edited on the train")
+    assert err.value.fields == {"body": ("edited on the train", "edited on the laptop")}
+    assert a.get("note", note["id"])["body"] == "edited on the laptop"
+
+
+def test_simultaneous_writes_from_threads_all_land(tmp_path):
+    first = Store.open(tmp_path)
+    task = first.create("task", title="counter")
+    errors = []
+
+    def worker(n):
+        try:
+            s = Store.open(tmp_path)
+            for _ in range(10):
+                s.update("task", task["id"], notes=f"worker {n}")
+            s.close()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == [] and first.get("task", task["id"])["version"] == 41
+
+
+def test_times_across_zones_and_midnight(store):
+    ist = timezone(timedelta(hours=5, minutes=30))
+    event = store.create(
+        "event",
+        title="Late flight",
+        start_at=datetime(2026, 12, 16, 23, 30, tzinfo=ist),
+        end_at=datetime(2026, 12, 17, 0, 40, tzinfo=UTC),
+    )
+    assert event["start_at"] == "2026-12-16T18:00:00+00:00" and event["end_at"] == "2026-12-17T00:40:00+00:00"
+
+
+def test_missing_records_are_reported(store):
+    with pytest.raises(NotFoundError):
+        store.get("task", "nope")
+    with pytest.raises(ValueError, match="unknown kind"):
+        store.get("spaceship", "x")
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote tests/test_store.py
+
+--- STEP 5: prove all 31 project files (M1 + M2) are identical to the original
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    '.env.example' = 'e8bedf795d347e414ab479f843a06b92b8801be4f98c52c95ee926a4f029acee'
+    '.gitignore' = '36215ab604ce0f5a2da3ef49faf702b40303dd374a0efb1a62b2f1dd2c6125bc'
+    'README.md' = '4e15413d3fe8fddae655f8809693b1a023d1dcc1b480b3b87881dab67d9bdfc4'
+    'docs/M1-design-note.md' = 'a31d1afad27686b6998bcf7a4655a11ccd592070f1a5f3eb48423c666fab991b'
+    'docs/M1-plan.md' = '8c80bd8126fe7933c6cbd8fe4cbf41ad88cd9db921cc044f192b2a6403ddc1b4'
+    'docs/M2-plan.md' = '11d2d7936b1318ecb039f784217910d5fc8eb78ce686d3cde72f6a66112b87af'
+    'docs/data-rules.md' = 'a4a6daaa2bb7e838f696d55855f54ce53398596ae1891177c3407061699306c6'
+    'docs/gap-log.md' = '61cb48f22ec18e21f76f0c7dba4ae72b4632ee1d619b1477c59c3576035e87a7'
+    'pyproject.toml' = 'accde65f53bc04e12d3aad1e1b8983666db5e46588038be2ae057a9a33b45809'
+    'requirements-dev.txt' = '336e86ba55a1f09907b70cf510ecf8aca711a9a58b35019953447364fbd1324b'
+    'requirements.txt' = '660e137a86a0503c8aa9694ca68d16d3d368639ddb35e0c894f72fae4edd6383'
+    'src/assistant/__init__.py' = '5027f738f1d76e5567505af4d1b76b6026f6f84ec773456c4822c8e5899e3438'
+    'src/assistant/app.py' = '115bc79236dafd7dc7540afb02eff94c35cc38b41bcc366c0c6a29acd8432e2f'
+    'src/assistant/db.py' = '21026c795401651f75cf4e201550b15f428133cbffc4d7c89795a000fd23a616'
+    'src/assistant/logs.py' = '2ef6cdd8b63335009aa074b9864c8616e0a02e5f621a5b69256e6626ea84374a'
+    'src/assistant/models.py' = 'b9784818dfba05a38272327fd387cf9b60e1de7e553dc56682f095ee596d40e4'
+    'src/assistant/observe.py' = '08517812f0fe5fa3075c8ea26e9afb1193366f5abd59dde2a68af66bee11f52f'
+    'src/assistant/redact.py' = 'd14ee2300f7f05cb67a4a7f3114901e8c490eafcb18915924dffbdddd0eea390'
+    'src/assistant/retention.py' = 'a171809badb197eb6dee5dd6e9069a528041ab4cb37791cfa903367d550e061b'
+    'src/assistant/settings.py' = 'd55bc0770cf6948131304b5a8c9573ccbb4377eb17b8d9f0169be1aac6c2f4cb'
+    'src/assistant/store.py' = '51eb42077571efe961b1894642ed5a41ecff70a3caab0a3eb568866e186a6ec3'
+    'src/main.py' = '6631990d7a5b7639759d8fd750336b69a235d2d9655e4fd759fadfea4ce9b145'
+    'tests/conftest.py' = '8294bd306cda7162235340c2e7b8b5deeb223170307762bb9d085748270c4cc5'
+    'tests/test_app.py' = '07d37a46580d32de0aa12af5a819555660363e2af082762ac0e260c44368804d'
+    'tests/test_db.py' = '3872b6601f302b65420fb3bea044f424c93f4b040ed7f7dc6caa4e502e148845'
+    'tests/test_models.py' = '71d3f29195920443c7489e4b80c6e0f13d882a27e13ff23084eb055490c0bc49'
+    'tests/test_observe.py' = '6a00efc8f6c49bd932cb6b8a5e69498b28b8605a0c38a6c1be499661c30c028c'
+    'tests/test_redact_and_logs.py' = '0deb6a71ac0ef11683feeabb956147e6924d4de1bc405150e78ed53a19b01ac1'
+    'tests/test_retention.py' = '6fd96b75514986f149143f197740a4223618e70a0ef495833fd10cc1828a1861'
+    'tests/test_settings.py' = 'd3bdb96e75905de9ff7acec39558f89091653dc8a471e560184426eb0d39fe16'
+    'tests/test_store.py' = '3eb626ab12cb256fe3fbf6fc3fbca152c9363ae2e308f95b541ed65c24969795'
+}
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel" }
+    elseif ((Get-FileHash $p -Algorithm SHA256).Hash.ToLower() -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 31 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+Invoke-Checked 'Formatting (ruff format --check)' { .\.venv\Scripts\python.exe -m ruff format --check . }
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M2 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 56 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M2: data layer - SQLite storage, migrations, history, search, conflict and retention rules"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M1 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M2-backup-<date> (Step 2).
+
+END OF FILE
