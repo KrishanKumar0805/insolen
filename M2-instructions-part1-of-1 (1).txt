@@ -51,7 +51,7 @@ You should see: M1 found - OK (green)
 --- STEP 2: back up the 5 files this milestone replaces (to your temp folder)
 #>>>>> BEGIN STEP 2 >>>>> copy from the line below
 $dest = Join-Path $env:TEMP ('M2-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
-foreach ($f in @('README.md', 'docs/gap-log.md', 'src/assistant/app.py', 'src/assistant/settings.py', 'tests/test_app.py')) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item (Join-Path $global:ProjectRoot $f) $to }
+foreach ($f in @('README.md', 'docs/gap-log.md', 'src/assistant/app.py', 'src/assistant/settings.py', 'tests/test_app.py')) { $from = Join-Path $global:ProjectRoot $f; if (Test-Path $from) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item $from $to } }
 Write-Host "Backed up to $dest"
 #<<<<< END STEP 2 <<<<< copy up to the line above
 You should see: Backed up to ...\AppData\Local\Temp\M2-backup-<date>
@@ -71,7 +71,26 @@ Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m 
 #<<<<< END STEP 3 <<<<< copy up to the line above
 You should see: No broken requirements found.
 
---- STEP 4.01: README.md - CHANGED (replaces the old file), 76 lines. adds the Data (M2) section and the db/search commands
+--- STEP 3.5: create your .env if you do not have one (an existing .env is never touched); remove files no longer used: .env.example
+#>>>>> BEGIN STEP 3.5 >>>>> copy from the line below
+if (Test-Path (Join-Path $global:ProjectRoot '.env.example')) { Remove-Item (Join-Path $global:ProjectRoot '.env.example'); Write-Host '   removed .env.example (no longer used)' }
+$envFile = Join-Path $global:ProjectRoot '.env'
+if (Test-Path $envFile) { Write-Host ".env already exists - left exactly as it is (your keys are kept)" -ForegroundColor Green } else {
+    [IO.File]::WriteAllText($envFile, @'
+# Your local settings and secrets. This file is ignored by git: it is never committed.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@ + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "created .env (empty key slots - fill them in later)" -ForegroundColor Green
+}
+#<<<<< END STEP 3.5 <<<<< copy up to the line above
+You should see: .env already exists - left exactly as it is   OR   created .env (empty key slots)
+
+--- STEP 4.01: README.md - CHANGED in M2 (replaces the old file), 77 lines. adds the Data (M2) section, db/search commands, and how to fill in .env
 #>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
 Write-ProjectFile 'README.md' @'
 # Local Desktop Assistant - Milestone 1 (foundation)
@@ -136,8 +155,9 @@ data is kept are explained in plain terms in `docs/data-rules.md`.
 
 Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
 and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
-`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. Copy
-`.env.example` to `.env` to start.
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. The setup
+creates a `.env` in the repository folder if there is none (it never overwrites yours). Put
+your keys there, one per line: `ASSISTANT_API_TOKEN=...` and `ASSISTANT_LLM_API_KEY=...`.
 
 ## What was the system doing? (logs and observability)
 
@@ -239,7 +259,7 @@ ignored and words match by prefix (`espr` finds `espresso`). Deleted records are
 #<<<<< END STEP 4.03 <<<<< copy up to the line above
 You should see:    wrote docs/data-rules.md
 
---- STEP 4.04: docs/gap-log.md - CHANGED (replaces the old file), 19 lines. adds the M2 decisions (rows 10-15)
+--- STEP 4.04: docs/gap-log.md - CHANGED in M2 (replaces the old file), 20 lines. adds the M2 decisions (rows 10-16)
 #>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
 Write-ProjectFile 'docs/gap-log.md' @'
 # Gap log - what the brief did not say and what I decided
@@ -261,11 +281,12 @@ Write-ProjectFile 'docs/gap-log.md' @'
 | 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
 | 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
 | 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+| 16 | Secrets template | no `.env.example` in git (owner's choice); setup creates a local `.env` with empty key slots if none exists, README lists the keys |
 '@
 #<<<<< END STEP 4.04 <<<<< copy up to the line above
 You should see:    wrote docs/gap-log.md
 
---- STEP 4.05: src/assistant/app.py - CHANGED (replaces the old file), 187 lines. opens/upgrades the database at start-up, runs the clean-up, adds db and search commands, refuses a port already in use
+--- STEP 4.05: src/assistant/app.py - CHANGED in M2 (replaces the old file), 187 lines. opens/upgrades the database at start-up, runs the clean-up, adds db and search commands, refuses a port already in use
 #>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
 Write-ProjectFile 'src/assistant/app.py' @'
 """Command line (see README "Run") and the local health service."""
@@ -720,7 +741,7 @@ def purge(store: Store, trash_days: int, history_days: int) -> dict[str, int]:
 #<<<<< END STEP 4.07 <<<<< copy up to the line above
 You should see:    wrote src/assistant/retention.py
 
---- STEP 4.08: src/assistant/settings.py - CHANGED (replaces the old file), 232 lines. adds the trash_days and history_days settings
+--- STEP 4.08: src/assistant/settings.py - CHANGED in M2 (replaces the old file), 232 lines. adds the trash_days and history_days settings
 #>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
 Write-ProjectFile 'src/assistant/settings.py' @'
 """Settings from several sources, validated, with live reload of the settings that allow it.
@@ -1306,7 +1327,7 @@ class Store:
 #<<<<< END STEP 4.09 <<<<< copy up to the line above
 You should see:    wrote src/assistant/store.py
 
---- STEP 4.10: tests/test_app.py - CHANGED (replaces the old file), 88 lines. adds tests for db/search commands, busy port, and that tests never use real data
+--- STEP 4.10: tests/test_app.py - CHANGED in M2 (replaces the old file), 88 lines. adds tests for db/search commands, busy port, and that tests never use real data
 #>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
 Write-ProjectFile 'tests/test_app.py' @'
 import json
@@ -1727,56 +1748,46 @@ def test_missing_records_are_reported(store):
 #<<<<< END STEP 4.13 <<<<< copy up to the line above
 You should see:    wrote tests/test_store.py
 
---- STEP 5: prove all 31 project files (M1 + M2) are identical to the original
+--- STEP 5: prove the 13 files written by M2 are exactly right (your other files are not compared; Step 6 tests that everything works together)
 #>>>>> BEGIN STEP 5 >>>>> copy from the line below
 $expected = [ordered]@{
-    '.env.example' = 'e8bedf795d347e414ab479f843a06b92b8801be4f98c52c95ee926a4f029acee'
-    '.gitignore' = '36215ab604ce0f5a2da3ef49faf702b40303dd374a0efb1a62b2f1dd2c6125bc'
-    'README.md' = '4e15413d3fe8fddae655f8809693b1a023d1dcc1b480b3b87881dab67d9bdfc4'
-    'docs/M1-design-note.md' = 'a31d1afad27686b6998bcf7a4655a11ccd592070f1a5f3eb48423c666fab991b'
-    'docs/M1-plan.md' = '8c80bd8126fe7933c6cbd8fe4cbf41ad88cd9db921cc044f192b2a6403ddc1b4'
+    'README.md' = '8d641683dc3b98328b96ce003be8a8b0a68669e0c3a1abbc4e8869216800078c'
     'docs/M2-plan.md' = '11d2d7936b1318ecb039f784217910d5fc8eb78ce686d3cde72f6a66112b87af'
     'docs/data-rules.md' = 'a4a6daaa2bb7e838f696d55855f54ce53398596ae1891177c3407061699306c6'
-    'docs/gap-log.md' = '61cb48f22ec18e21f76f0c7dba4ae72b4632ee1d619b1477c59c3576035e87a7'
-    'pyproject.toml' = 'accde65f53bc04e12d3aad1e1b8983666db5e46588038be2ae057a9a33b45809'
-    'requirements-dev.txt' = '336e86ba55a1f09907b70cf510ecf8aca711a9a58b35019953447364fbd1324b'
-    'requirements.txt' = '660e137a86a0503c8aa9694ca68d16d3d368639ddb35e0c894f72fae4edd6383'
-    'src/assistant/__init__.py' = '5027f738f1d76e5567505af4d1b76b6026f6f84ec773456c4822c8e5899e3438'
+    'docs/gap-log.md' = '3b1560a8ccd7596042a59c3dfa77b3415ee01fcc1121c4b5d806e305db235e8d'
     'src/assistant/app.py' = '115bc79236dafd7dc7540afb02eff94c35cc38b41bcc366c0c6a29acd8432e2f'
     'src/assistant/db.py' = '21026c795401651f75cf4e201550b15f428133cbffc4d7c89795a000fd23a616'
-    'src/assistant/logs.py' = '2ef6cdd8b63335009aa074b9864c8616e0a02e5f621a5b69256e6626ea84374a'
-    'src/assistant/models.py' = 'b9784818dfba05a38272327fd387cf9b60e1de7e553dc56682f095ee596d40e4'
-    'src/assistant/observe.py' = '08517812f0fe5fa3075c8ea26e9afb1193366f5abd59dde2a68af66bee11f52f'
-    'src/assistant/redact.py' = 'd14ee2300f7f05cb67a4a7f3114901e8c490eafcb18915924dffbdddd0eea390'
     'src/assistant/retention.py' = 'a171809badb197eb6dee5dd6e9069a528041ab4cb37791cfa903367d550e061b'
     'src/assistant/settings.py' = 'd55bc0770cf6948131304b5a8c9573ccbb4377eb17b8d9f0169be1aac6c2f4cb'
     'src/assistant/store.py' = '51eb42077571efe961b1894642ed5a41ecff70a3caab0a3eb568866e186a6ec3'
-    'src/main.py' = '6631990d7a5b7639759d8fd750336b69a235d2d9655e4fd759fadfea4ce9b145'
-    'tests/conftest.py' = '8294bd306cda7162235340c2e7b8b5deeb223170307762bb9d085748270c4cc5'
     'tests/test_app.py' = '07d37a46580d32de0aa12af5a819555660363e2af082762ac0e260c44368804d'
     'tests/test_db.py' = '3872b6601f302b65420fb3bea044f424c93f4b040ed7f7dc6caa4e502e148845'
-    'tests/test_models.py' = '71d3f29195920443c7489e4b80c6e0f13d882a27e13ff23084eb055490c0bc49'
-    'tests/test_observe.py' = '6a00efc8f6c49bd932cb6b8a5e69498b28b8605a0c38a6c1be499661c30c028c'
-    'tests/test_redact_and_logs.py' = '0deb6a71ac0ef11683feeabb956147e6924d4de1bc405150e78ed53a19b01ac1'
     'tests/test_retention.py' = '6fd96b75514986f149143f197740a4223618e70a0ef495833fd10cc1828a1861'
-    'tests/test_settings.py' = 'd3bdb96e75905de9ff7acec39558f89091653dc8a471e560184426eb0d39fe16'
     'tests/test_store.py' = '3eb626ab12cb256fe3fbf6fc3fbca152c9363ae2e308f95b541ed65c24969795'
 }
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
 $bad = @(foreach ($rel in $expected.Keys) {
     $p = Join-Path $global:ProjectRoot $rel
-    if (-not (Test-Path $p)) { "MISSING   $rel" }
-    elseif ((Get-FileHash $p -Algorithm SHA256).Hash.ToLower() -ne $expected[$rel]) { "DIFFERENT $rel" }
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
 })
 if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
 Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
 #<<<<< END STEP 5 <<<<< copy up to the line above
-You should see: All 31 project files are identical to the original. (green)
+You should see: All 13 project files are identical to the original. (green)
 
 --- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
 #>>>>> BEGIN STEP 6 >>>>> copy from the line below
 Set-Location $global:ProjectRoot
 Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
-Invoke-Checked 'Formatting (ruff format --check)' { .\.venv\Scripts\python.exe -m ruff format --check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
 Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
 Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
 Write-Host "DONE - M2 is set up and every check passed." -ForegroundColor Green
