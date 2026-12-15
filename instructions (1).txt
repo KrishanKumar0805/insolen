@@ -1,0 +1,1497 @@
+==============================================================================
+INSTRUCTIONS.TXT - rebuild the Local Desktop Assistant (Milestone 1) on another
+Windows computer, using only the VS Code PowerShell terminal.
+==============================================================================
+This file contains EVERYTHING: the folder structure, the virtual environment, the
+pinned packages and the full code of all 23 project files. No zip or source code is needed.
+
+BEFORE YOU START
+  - Install Python 3.12 from python.org (tick "Add python.exe to PATH") and Git.
+  - Clone the assignment repository. Its root has .github, src\main.py, bypass, Dockerfile.
+  - Save this file as Downloads\instructions.txt (outside the repository).
+  - In VS Code: File > Open Folder (the repository), then Terminal > New Terminal.
+
+HOW TO READ A STEP
+  Each step is a title line, then the text to paste between two marker lines:
+      #>>>>> BEGIN STEP ...   <- copy from the line AFTER this one
+      #<<<<< END STEP ...     <- up to the line BEFORE this one
+  The marker lines start with # (a comment), so copying them too does no harm.
+  Paste into the terminal (Ctrl+V), press Enter, and check "You should see".
+
+EASIEST WAY - ONE LINE DOES EVERYTHING (Steps 0-6)
+  Open the terminal in the repository folder, paste this ONE line, press Enter, wait 1-2 min:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\instructions.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  At the end you see in green: DONE - Milestone 1 is set up and every check passed.
+  If you saved this file somewhere else, change $HOME\Downloads\instructions.txt in the line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it, paste the line again.
+  Then do Step 7 (start the service, commit) yourself.
+
+OTHER WAYS (same result)
+  OPTION 1: paste the block in PART B (the same command, spread over several lines).
+  OPTION 2: do PART C yourself, Step 0 to Step 7, in order. Every step can be re-run.
+  If you open a new terminal halfway, run Step 0 again first.
+
+==============================================================================
+PART B - OPTION 1: RUN STEPS 0-6 WITH ONE PASTE
+==============================================================================
+Runs every step of Part C from Step 0 to Step 6 in order and stops at the first error.
+#>>>>> BEGIN STEP B (manual - never run automatically) >>>>> copy from the line below
+$TxtPath = "$HOME\Downloads\instructions.txt"   # <-- change if you saved the file elsewhere
+$txt = [IO.File]::ReadAllText((Resolve-Path $TxtPath).Path)
+$steps = [regex]::Matches($txt, '(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<body>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')
+Write-Host "Found $($steps.Count) steps (expected 29)." -ForegroundColor Cyan
+try {
+    foreach ($s in $steps) { Write-Host "== Step $($s.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($s.Groups['body'].Value)) }
+    Write-Host "ALL STEPS FINISHED - now do Step 7." -ForegroundColor Green
+} catch { Write-Host "STOPPED at step $($s.Groups['n'].Value): $_" -ForegroundColor Red }
+#<<<<< END STEP B <<<<< copy up to the line above
+You should see: 'Found 29 steps', the output of each step, then 'DONE' and 'ALL STEPS FINISHED'.
+
+==============================================================================
+PART C - OPTION 2: STEP BY STEP
+==============================================================================
+Steps: 0 helpers | 1 folders | 2 backup main.py | 3 requirements + venv + install |
+       4 write the 21 files | 5 verify | 6 run all checks | 7 run and commit (manual)
+
+--- STEP 0: check the folder and load two helper commands (Invoke-Checked, Write-ProjectFile)
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run Step 0 again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: create the folder structure (docs, src\assistant, tests)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+foreach ($folder in @('docs', 'src\assistant', 'tests')) {
+    New-Item -ItemType Directory -Force -Path (Join-Path $global:ProjectRoot $folder) | Out-Null
+    Write-Host "   folder $folder"
+}
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: three 'folder ...' lines
+
+--- STEP 2: back up the original src\main.py to your temp folder
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$backup = Join-Path $env:TEMP ('main.py.original-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+if (-not (Select-String -Quiet -Path (Join-Path $global:ProjectRoot 'src\main.py') -Pattern 'assistant.app')) {
+    Copy-Item (Join-Path $global:ProjectRoot 'src\main.py') $backup; Write-Host "Original src\main.py backed up to $backup"
+} else { Write-Host "src\main.py was already replaced earlier - nothing to back up." }
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Original src\main.py backed up to ...
+
+--- STEP 3.1: write requirements.txt (runtime package, pinned)
+#>>>>> BEGIN STEP 3.1 >>>>> copy from the line below
+Write-ProjectFile 'requirements.txt' @'
+# Runtime dependencies, pinned exactly. tzdata = time-zone database (Windows has none built in).
+tzdata==2026.6
+'@
+#<<<<< END STEP 3.1 <<<<< copy up to the line above
+You should see:    wrote requirements.txt
+
+--- STEP 3.2: write requirements-dev.txt (pytest and ruff, pinned)
+#>>>>> BEGIN STEP 3.2 >>>>> copy from the line below
+Write-ProjectFile 'requirements-dev.txt' @'
+# Test and lint tools, pinned exactly (including what pytest needs).
+-r requirements.txt
+pytest==9.2.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+colorama==0.4.6 ; sys_platform == "win32"
+ruff==0.17.7
+'@
+#<<<<< END STEP 3.2 <<<<< copy up to the line above
+You should see:    wrote requirements-dev.txt
+
+--- STEP 3.3: create the virtual environment .venv and install the packages (needs internet, ~1 min)
+#>>>>> BEGIN STEP 3.3 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code, run Step 0 and this step." }
+}
+Invoke-Checked 'Python version (3.11 or newer needed)' { .\.venv\Scripts\python.exe -c "import sys; print(sys.version); sys.exit(sys.version_info < (3, 11))" }
+Invoke-Checked 'Installing pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3.3 <<<<< copy up to the line above
+You should see: pip install lines, then 'No broken requirements found.'
+
+--- STEP 4.01: .gitignore (17 lines) - keeps secrets, local data and the venv out of git
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile '.gitignore' @'
+# Secrets - never commit
+.env
+config.toml
+*.key
+*.pem
+
+# Local data, logs and observability runs (the data folder lives outside the repo by default)
+data/
+logs/
+observability/
+
+# Python and tools
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote .gitignore
+
+--- STEP 4.02: .env.example (7 lines) - template for your .env (secrets go there, never in git)
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile '.env.example' @'
+# Copy this file to .env and fill it in. .env is git-ignored: never commit it.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote .env.example
+
+--- STEP 4.03: pyproject.toml (18 lines) - project info plus pytest and ruff settings
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'pyproject.toml' @'
+[project]
+name = "local-desktop-assistant"
+version = "0.1.0"
+description = "Backend and agent layer of a local-first desktop assistant."
+requires-python = ">=3.11"
+dependencies = ["tzdata"]  # exact pins live in requirements.txt / requirements-dev.txt
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote pyproject.toml
+
+--- STEP 4.04: README.md (60 lines) - how to set up, run and configure the project
+#>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. Copy
+`.env.example` to `.env` to start.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Code layout and design choices: `docs/M1-design-note.md`. Plan and decisions: `docs/M1-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.04 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.05: docs/M1-design-note.md (32 lines) - how the pieces fit together and why
+#>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
+Write-ProjectFile 'docs/M1-design-note.md' @'
+# M1 design note
+
+## Modules
+`settings` (no project imports) -> `redact` -> `observe` -> `logs` -> `app`; `models` stands alone.
+Only the standard library is used at runtime, plus `tzdata` for time zones on Windows.
+
+## Settings
+`load()` collects raw values from each source with a label, converts and validates each one, and
+reports every problem at once (with a "did you mean" hint for typos). `Settings` is a frozen
+dataclass, so code never sees a half-updated object. `SettingsManager` polls the config and .env
+files; on a change it reloads, swaps in the live settings, keeps restart-only ones, and tells
+listeners (the app updates the log level and the secret list). A bad edit is logged and ignored.
+
+## Logging and secrets
+Every log line and observability entry goes through `redact()`, which masks known secret values
+and common shapes (`token=...`, `Bearer ...`, `sk-...`). `Secret` hides its value in `repr`.
+
+## Observability
+`OBSERVER` is the single global recorder. `run()` creates
+`observability/runs/<date>/<run_id>/` with `run.json` (status, duration, total cost) and
+`events.jsonl` (one entry per `record()` or `step()`). Log lines carry the same `run_id`.
+Plain JSON files: no external tool, easy to read, easy to delete.
+
+## Shared terms (models)
+`Event`, `Task` and `Note` share `Record` (id, title, created). JSON is written atomically
+(temporary file + rename) with `ensure_ascii=False`, so odd characters survive exactly.
+
+## Scenario coverage
+Typo -> clear error, exit 2 (test_settings, test_app). Moved data -> `data_dir`, missing drive
+reported. Late-night flight -> aware datetimes (test_models). Odd characters and day-one note ->
+test_models. Tomas -> secrets masked everywhere. Live change -> SettingsManager. Debugging ->
+`runs list`, run folders and log `run_id`.
+'@
+#<<<<< END STEP 4.05 <<<<< copy up to the line above
+You should see:    wrote docs/M1-design-note.md
+
+--- STEP 4.06: docs/M1-plan.md (23 lines) - the one-page M1 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.06 >>>>> copy from the line below
+Write-ProjectFile 'docs/M1-plan.md' @'
+# M1 plan (written before coding)
+
+**Goal:** a reproducible project with settings from several sources, shared project terms, an
+observability system and a test suite that later milestones can build on.
+
+## Risks
+- Breaking the baseline: CI and Docker expect `GET -> {"status": "ok"}` on `PORT` (default 8080).
+- Secrets leaking into git, logs or observability files.
+- A typo in a setting failing silently, or a live settings change leaving the app half-configured.
+- Windows specifics: no built-in time-zone data, drive letters that disappear (external drives).
+
+## Assumptions
+- Single user, Windows 10/11, Python 3.12 (3.11+ works); no database is needed yet (SQLite comes in M2).
+- "Cost" means money spent on LLM calls; M1 records the field, later milestones fill it.
+- A run is one start of the program; requests inside it are steps of that run.
+
+## Not clear from the brief (decided, see gap-log.md)
+- Which settings may change while running, where config files live, what counts as "sensitive".
+
+## Done when
+- A new machine follows the README and gets every check green.
+- Each scenario step (typo, moved data folder, late-night event, odd characters, live change,
+  old note, finding what happened) has a test or a documented command.
+'@
+#<<<<< END STEP 4.06 <<<<< copy up to the line above
+You should see:    wrote docs/M1-plan.md
+
+--- STEP 4.07: docs/gap-log.md (13 lines) - what the brief did not say and what was decided
+#>>>>> BEGIN STEP 4.07 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+'@
+#<<<<< END STEP 4.07 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.08: src/assistant/__init__.py (1 lines) - marks the assistant package
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/__init__.py' @'
+"""Local Desktop Assistant - backend and agent layer (Milestone 1: foundation)."""
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote src/assistant/__init__.py
+
+--- STEP 4.09: src/assistant/app.py (98 lines) - the health service and the commands (config check/show, runs list)
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import logs
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import Settings, SettingsError, SettingsManager
+
+log = logging.getLogger("assistant")
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    add_secret(settings.api_token.value)
+    add_secret(settings.llm_api_key.value)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        server = ThreadingHTTPServer((s.host, s.port), HealthHandler)
+        manager.watch()
+        log.info("listening on http://127.0.0.1:%s (Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            log.info("stopping")
+        finally:
+            manager.stop()
+            server.server_close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant (Milestone 1)")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument("command", nargs="*", help="serve (default) | config check | config show | runs list")
+    args = parser.parse_args(argv)
+    command = " ".join(args.command) or "serve"
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:6} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.10: src/assistant/logs.py (55 lines) - logging: console lines plus a JSON log file with run ids
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/logs.py' @'
+"""Logging: readable lines on the console, JSON lines in <data_dir>/logs/assistant.log.
+
+Every entry passes through redact(), and file entries carry the current run id, so a log line
+can be matched with its observability run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import UTC, datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from .observe import OBSERVER
+from .redact import redact
+
+
+class ConsoleFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(super().format(record))
+
+
+class JsonFormatter(logging.Formatter):
+    def format(self, record: logging.LogRecord) -> str:
+        entry = {
+            "time": datetime.fromtimestamp(record.created, UTC).isoformat(timespec="milliseconds"),
+            "level": record.levelname,
+            "logger": record.name,
+            "run_id": OBSERVER.run_id,
+            "message": redact(record.getMessage()),
+        }
+        if record.exc_info:
+            entry["error"] = redact(self.formatException(record.exc_info))
+        return json.dumps(entry, ensure_ascii=False)
+
+
+def setup(level: str, log_dir: Path | None) -> None:
+    """(Re)configure logging. Only handlers added here are replaced."""
+    root = logging.getLogger()
+    for handler in [h for h in root.handlers if getattr(h, "assistant", False)]:
+        root.removeHandler(handler)
+        handler.close()
+    console = logging.StreamHandler()
+    console.setFormatter(ConsoleFormatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%H:%M:%S"))
+    handlers: list[logging.Handler] = [console]
+    if log_dir is not None:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        file = RotatingFileHandler(log_dir / "assistant.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        file.setFormatter(JsonFormatter())
+        handlers.append(file)
+    for handler in handlers:
+        handler.assistant = True
+        root.addHandler(handler)
+    root.setLevel(level)
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote src/assistant/logs.py
+
+--- STEP 4.11: src/assistant/models.py (99 lines) - shared project terms: Event, Task, Note (versioned JSON)
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/models.py' @'
+"""Shared project terms: the records the assistant keeps (Event, Task, Note).
+
+Records are saved as versioned JSON (schema_version), written atomically, and read back
+tolerantly: unknown fields are ignored and older versions are upgraded, so a note saved on
+day one still opens after later releases. Times are always timezone-aware.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import asdict, dataclass, field, fields
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, ClassVar, Self
+
+SCHEMA_VERSION = 1
+
+
+def _aware(value: datetime | str, name: str) -> datetime:
+    value = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if value.tzinfo is None:
+        raise ValueError(f"{name} must include a time zone, e.g. 2026-12-16T23:30:00+05:30")
+    return value
+
+
+@dataclass(kw_only=True)
+class Record:
+    kind: ClassVar[str] = "record"
+    title: str
+    id: str = field(default_factory=lambda: uuid.uuid4().hex)
+    created: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def __post_init__(self) -> None:
+        for f in fields(self):
+            if f.type in ("datetime", "datetime | None") and getattr(self, f.name) is not None:
+                setattr(self, f.name, _aware(getattr(self, f.name), f.name))
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {k: v.isoformat() if isinstance(v, datetime) else v for k, v in asdict(self).items()}
+        return {"kind": self.kind, "schema_version": SCHEMA_VERSION, **data}
+
+    @classmethod
+    def upgrade(cls, data: dict[str, Any], version: int) -> dict[str, Any]:
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Self:
+        data = cls.upgrade(dict(data), int(data.get("schema_version", 0)))
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
+
+@dataclass(kw_only=True)
+class Event(Record):
+    kind: ClassVar[str] = "event"
+    start: datetime
+    end: datetime
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if self.end < self.start:  # compared as instants, so an arrival after midnight elsewhere is fine
+            raise ValueError("an event cannot end before it starts")
+
+
+@dataclass(kw_only=True)
+class Task(Record):
+    kind: ClassVar[str] = "task"
+    due: datetime | None = None
+    done: bool = False
+
+
+@dataclass(kw_only=True)
+class Note(Record):
+    kind: ClassVar[str] = "note"
+    body: str = ""
+    tags: list[str] = field(default_factory=list)
+
+    @classmethod
+    def upgrade(cls, data: dict[str, Any], version: int) -> dict[str, Any]:
+        if version < 1 and "text" in data:  # version 0 called the body "text"
+            data["body"] = data.pop("text")
+        return data
+
+
+KINDS: dict[str, type[Record]] = {c.kind: c for c in (Event, Task, Note)}
+
+
+def save(record: Record, path: Path) -> None:
+    """Write via a temporary file and rename, so an interrupted save never leaves half a file."""
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def load(path: Path) -> Record:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return KINDS[data.get("kind", "note")].from_dict(data)
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote src/assistant/models.py
+
+--- STEP 4.12: src/assistant/observe.py (131 lines) - observability: one folder per run with run.json and events.jsonl
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/observe.py' @'
+"""Observability: one global recorder (OBSERVER) that the rest of the project uses.
+
+Every run (one start of the program) gets a unique id and its own folder:
+
+    <data_dir>/observability/runs/<YYYY-MM-DD>/<run_id>/run.json      summary: kind, status, times, duration, cost
+    <data_dir>/observability/runs/<YYYY-MM-DD>/<run_id>/events.jsonl  one JSON line per recorded step
+
+Run ids start with the UTC time, so they sort in time order. Text is redacted before it is stored.
+"""
+
+from __future__ import annotations
+
+import json
+import secrets
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+
+from .redact import redact
+
+
+def new_run_id(now: datetime | None = None) -> str:
+    now = now or datetime.now(UTC)
+    return now.strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(3)
+
+
+def _clean(fields: dict[str, object]) -> dict[str, object]:
+    return {k: redact(v) if isinstance(v, str) else v for k, v in fields.items()}
+
+
+def _write_json(path: Path, data: dict[str, object]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(path)
+
+
+class Observer:
+    def __init__(self) -> None:
+        self.root: Path | None = None
+        self.run_id: str | None = None
+        self._folder: Path | None = None
+        self._summary: dict[str, object] = {}
+        self._lock = threading.Lock()
+
+    def configure(self, data_dir: Path) -> None:
+        self.root = data_dir / "observability" / "runs"
+
+    @contextmanager
+    def run(self, kind: str, **info: object) -> Iterator[str]:
+        """Record one run: everything recorded inside the block lands in the same folder."""
+        if self.root is None:
+            raise RuntimeError("call OBSERVER.configure(data_dir) first")
+        started = datetime.now(UTC)
+        self.run_id = new_run_id(started)
+        self._folder = self.root / started.strftime("%Y-%m-%d") / self.run_id
+        self._folder.mkdir(parents=True, exist_ok=True)
+        self._summary = {
+            "run_id": self.run_id,
+            "kind": kind,
+            "status": "running",
+            "started": started.isoformat(),
+            "cost_usd": 0.0,
+            **_clean(info),
+        }
+        _write_json(self._folder / "run.json", self._summary)
+        t0, status = time.perf_counter(), "ok"
+        try:
+            yield self.run_id
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            self._summary.update(
+                status=status,
+                ended=datetime.now(UTC).isoformat(),
+                duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+            )
+            _write_json(self._folder / "run.json", self._summary)
+            self.run_id = self._folder = None
+
+    def record(
+        self,
+        event: str,
+        *,
+        status: str = "ok",
+        duration_ms: float | None = None,
+        cost_usd: float | None = None,
+        **fields: object,
+    ) -> None:
+        """Append one entry to the current run. Does nothing outside a run."""
+        with self._lock:
+            if self._folder is None:
+                return
+            entry = {
+                "time": datetime.now(UTC).isoformat(),
+                "run_id": self.run_id,
+                "event": event,
+                "status": status,
+                "duration_ms": duration_ms,
+                "cost_usd": cost_usd,
+                **_clean(fields),
+            }
+            if cost_usd:
+                self._summary["cost_usd"] = float(self._summary["cost_usd"]) + cost_usd
+            with (self._folder / "events.jsonl").open("a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+    @contextmanager
+    def step(self, event: str, **fields: object) -> Iterator[None]:
+        """Time a block and record it with status ok or error."""
+        t0, status = time.perf_counter(), "ok"
+        try:
+            yield
+        except Exception as exc:
+            status, fields["error"] = "error", type(exc).__name__
+            raise
+        finally:
+            self.record(event, status=status, duration_ms=round((time.perf_counter() - t0) * 1000, 3), **fields)
+
+    def list_runs(self) -> list[dict[str, object]]:
+        """Run summaries, newest first."""
+        if self.root is None or not self.root.is_dir():
+            return []
+        files = sorted(self.root.glob("*/*/run.json"), key=lambda p: p.parent.name, reverse=True)
+        return [json.loads(p.read_text(encoding="utf-8")) for p in files]
+
+
+OBSERVER = Observer()
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote src/assistant/observe.py
+
+--- STEP 4.13: src/assistant/redact.py (27 lines) - masks secrets in everything that is written
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/redact.py' @'
+"""Masking of secrets in anything the assistant writes (logs, observability entries)."""
+
+from __future__ import annotations
+
+import re
+
+MASK = "********"
+_known: set[str] = set()
+_PATTERNS = [
+    re.compile(r"(?i)\b((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s&\"',;]+"),  # key=value
+    re.compile(r"(?i)\b(bearer\s+)[\w\-.~+/]+=*"),  # Authorization: Bearer ...
+    re.compile(r"()\bsk-[A-Za-z0-9_\-]{8,}"),  # API keys shaped like sk-...
+]
+
+
+def add_secret(value: str) -> None:
+    """Remember a secret value so it is masked wherever it appears."""
+    if len(value) >= 4:
+        _known.add(value)
+
+
+def redact(text: str) -> str:
+    for secret in sorted(_known, key=len, reverse=True):
+        text = text.replace(secret, MASK)
+    for pattern in _PATTERNS:
+        text = pattern.sub(lambda m: m.group(1) + MASK, text)
+    return text
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote src/assistant/redact.py
+
+--- STEP 4.14: src/assistant/settings.py (228 lines) - settings: sources, precedence, validation, live reload
+#>>>>> BEGIN STEP 4.14 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token, llm_api_key) are accepted only from .env or the environment.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key"})
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _convert(name: str, value: object) -> object:
+    if name == "port":
+        try:
+            port = int(str(value))
+        except ValueError:
+            port = 0
+        if isinstance(value, bool) or not 1 <= port <= 65535:
+            raise ValueError("must be a whole number from 1 to 65535")
+        return port
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.14 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.15: src/main.py (17 lines) - entry point - REPLACES the original (backed up in Step 2), same health contract
+#>>>>> BEGIN STEP 4.15 >>>>> copy from the line below
+Write-ProjectFile 'src/main.py' @'
+"""Entry point: `python src/main.py` starts the local service.
+
+Keeps the baseline contract: every GET returns {"status": "ok"} and the port comes from PORT
+(default 8080). `python src/main.py --help` lists the other commands.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from assistant.app import HealthHandler, main  # noqa: E402
+
+__all__ = ["HealthHandler", "main"]
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'@
+#<<<<< END STEP 4.15 <<<<< copy up to the line above
+You should see:    wrote src/main.py
+
+--- STEP 4.16: tests/conftest.py (23 lines) - gives every test its own temporary config, .env and data folder
+#>>>>> BEGIN STEP 4.16 >>>>> copy from the line below
+Write-ProjectFile 'tests/conftest.py' @'
+"""Every test gets its own config file, .env file and data folder; nothing touches the real ones."""
+
+import logging
+import os
+
+import pytest
+
+from assistant.observe import OBSERVER
+
+
+@pytest.fixture(autouse=True)
+def isolated(tmp_path, monkeypatch):
+    for key in [k for k in os.environ if k.startswith("ASSISTANT_") or k == "PORT"]:
+        monkeypatch.delenv(key)
+    paths = {"config": tmp_path / "config.toml", "env": tmp_path / ".env", "data": tmp_path / "data"}
+    monkeypatch.setenv("ASSISTANT_CONFIG_FILE", str(paths["config"]))
+    monkeypatch.setenv("ASSISTANT_ENV_FILE", str(paths["env"]))
+    monkeypatch.setenv("ASSISTANT_DATA_DIR", str(paths["data"]))
+    yield paths
+    OBSERVER.root = OBSERVER.run_id = None
+    for handler in [h for h in logging.getLogger().handlers if getattr(h, "assistant", False)]:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+'@
+#<<<<< END STEP 4.16 <<<<< copy up to the line above
+You should see:    wrote tests/conftest.py
+
+--- STEP 4.17: tests/test_app.py (48 lines) - tests for the health service, commands and .gitignore
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_app.py' @'
+import json
+import threading
+import urllib.request
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from assistant.app import HealthHandler, main
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("path", ["/health", "/", "/anything?token=abc"])
+def test_every_get_returns_status_ok(path):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), HealthHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{server.server_port}{path}", timeout=5) as resp:
+            assert resp.status == 200 and json.loads(resp.read()) == {"status": "ok"}
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_config_check_ok_and_typo_exit_codes(isolated, capsys):
+    assert main(["config", "check"]) == 0 and "Configuration OK" in capsys.readouterr().out
+    isolated["config"].write_text('log_levle = "DEBUG"\n')
+    assert main(["config", "check"]) == 2
+    assert "did you mean 'log_level'" in capsys.readouterr().err
+
+
+def test_config_show_masks_secrets_and_set_overrides(monkeypatch, capsys):
+    monkeypatch.setenv("ASSISTANT_LLM_API_KEY", "sk-live-0123456789")
+    assert main(["--set", "port=9001", "config", "show"]) == 0
+    out = capsys.readouterr().out
+    assert "sk-live-0123456789" not in out and "9001" in out and "from --set" in out
+
+
+def test_main_py_keeps_the_baseline_entry_point():
+    source = (ROOT / "src" / "main.py").read_text(encoding="utf-8")
+    assert "HealthHandler" in source and "PORT" in source
+
+
+def test_gitignore_keeps_secrets_and_local_data_out():
+    ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
+    for entry in (".env", "config.toml", "data/", "logs/", "observability/", ".venv/"):
+        assert entry in ignored
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote tests/test_app.py
+
+--- STEP 4.18: tests/test_models.py (55 lines) - tests for Event, Task, Note
+#>>>>> BEGIN STEP 4.18 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_models.py' @'
+import json
+from datetime import UTC, datetime, timedelta, timezone
+
+import pytest
+
+from assistant.models import Event, Note, Task, load, save
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def test_late_night_flight_across_midnight_and_time_zones(tmp_path):
+    flight = Event(
+        title="Flight BLR->LHR",
+        start=datetime(2026, 12, 16, 23, 30, tzinfo=IST),
+        end=datetime(2026, 12, 17, 0, 40, tzinfo=UTC),
+    )
+    save(flight, tmp_path / "e.json")
+    again = load(tmp_path / "e.json")
+    assert again == flight and again.end - again.start == timedelta(hours=6, minutes=40)
+
+
+def test_times_without_zone_and_backwards_events_are_rejected():
+    with pytest.raises(ValueError, match="time zone"):
+        Task(title="x", due=datetime(2026, 1, 1, 9, 0))
+    with pytest.raises(ValueError, match="before it starts"):
+        Event(title="x", start=datetime(2026, 1, 2, tzinfo=UTC), end=datetime(2026, 1, 1, tzinfo=UTC))
+
+
+def test_odd_characters_survive_exactly(tmp_path):
+    odd = "".join(map(chr, [0xE9, 0x928, 0x92E, 0x938, 0x94D, 0x924, 0x947, 0x1F600, 0x200B, 0xFEFF]))
+    body = "Long paste: " + odd + "\ttab\r\nend"
+    save(Note(title="pasted", body=body, tags=[chr(0x65E5) + chr(0x672C)]), tmp_path / "n.json")
+    assert load(tmp_path / "n.json").body == body
+
+
+def test_note_from_day_one_still_opens(tmp_path):
+    old = {
+        "kind": "note",
+        "id": "abc",
+        "title": "first note",
+        "text": "hello",
+        "created": "2026-01-01T09:00:00+05:30",
+        "colour": "blue",
+    }  # version 0, plus an unknown field
+    (tmp_path / "old.json").write_text(json.dumps(old), encoding="utf-8")
+    note = load(tmp_path / "old.json")
+    assert isinstance(note, Note) and note.body == "hello" and note.id == "abc"
+
+
+def test_save_replaces_atomically_and_leaves_no_temp_file(tmp_path):
+    path = tmp_path / "t.json"
+    save(Task(title="v1"), path)
+    save(Task(title="v2"), path)
+    assert load(path).title == "v2" and [p.name for p in tmp_path.iterdir()] == ["t.json"]
+    assert json.loads(path.read_text())["schema_version"] == 1
+'@
+#<<<<< END STEP 4.18 <<<<< copy up to the line above
+You should see:    wrote tests/test_models.py
+
+--- STEP 4.19: tests/test_observe.py (55 lines) - tests for the observability system
+#>>>>> BEGIN STEP 4.19 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_observe.py' @'
+import json
+
+import pytest
+
+from assistant.observe import OBSERVER, new_run_id
+from assistant.redact import MASK
+
+
+def test_run_folder_layout_and_summary(tmp_path):
+    OBSERVER.configure(tmp_path)
+    with OBSERVER.run("demo", note="hello") as run_id:
+        OBSERVER.record("llm.call", cost_usd=0.002, model="test")
+        with OBSERVER.step("work"):
+            pass
+    folder = next((tmp_path / "observability" / "runs").glob(f"*/{run_id}"))
+    summary = json.loads((folder / "run.json").read_text())
+    assert summary["status"] == "ok" and summary["kind"] == "demo" and summary["duration_ms"] >= 0
+    assert summary["cost_usd"] == pytest.approx(0.002)
+    events = [json.loads(line) for line in (folder / "events.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events] == ["llm.call", "work"]
+    assert all(e["run_id"] == run_id and "time" in e for e in events)
+
+
+def test_failed_step_and_run_are_marked_error(tmp_path):
+    OBSERVER.configure(tmp_path)
+    with pytest.raises(ZeroDivisionError), OBSERVER.run("demo") as run_id, OBSERVER.step("divide"):
+        1 / 0  # noqa: B018
+    folder = next((tmp_path / "observability" / "runs").glob(f"*/{run_id}"))
+    assert json.loads((folder / "run.json").read_text())["status"] == "error"
+    event = json.loads((folder / "events.jsonl").read_text())
+    assert (event["status"], event["error"]) == ("error", "ZeroDivisionError")
+
+
+def test_secrets_are_not_stored(tmp_path):
+    OBSERVER.configure(tmp_path)
+    with OBSERVER.run("demo") as run_id:
+        OBSERVER.record("request", url="/x?token=abcdef123")
+    text = next((tmp_path / "observability").rglob("events.jsonl")).read_text()
+    assert "abcdef123" not in text and MASK in text and run_id in text
+
+
+def test_run_ids_are_unique_and_sorted_by_time_and_listed_newest_first(tmp_path):
+    ids = [new_run_id() for _ in range(50)]
+    assert len(set(ids)) == 50 and ids == sorted(ids, key=lambda i: i[:22])
+    OBSERVER.configure(tmp_path)
+    for kind in ("first", "second"):
+        with OBSERVER.run(kind):
+            pass
+    assert [r["kind"] for r in OBSERVER.list_runs()] == ["second", "first"]
+
+
+def test_record_outside_a_run_is_ignored(tmp_path):
+    OBSERVER.configure(tmp_path)
+    OBSERVER.record("nothing")
+    assert not (tmp_path / "observability").exists()
+'@
+#<<<<< END STEP 4.19 <<<<< copy up to the line above
+You should see:    wrote tests/test_observe.py
+
+--- STEP 4.20: tests/test_redact_and_logs.py (39 lines) - tests for secret masking and logging
+#>>>>> BEGIN STEP 4.20 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_redact_and_logs.py' @'
+import json
+import logging
+
+from assistant import logs
+from assistant.observe import OBSERVER
+from assistant.redact import MASK, add_secret, redact
+
+
+def test_known_secrets_and_common_shapes_are_masked():
+    add_secret("my-own-token-value")
+    text = "t=my-own-token-value api_key=abc123 Authorization: Bearer xyz.987 key sk-ABCDEFGH12345"
+    out = redact(text)
+    for leaked in ("my-own-token-value", "abc123", "xyz.987", "sk-ABCDEFGH12345"):
+        assert leaked not in out
+    assert out.count(MASK) == 4
+
+
+def test_ordinary_text_is_left_alone():
+    text = (
+        "Flight lands 00:40 "
+        + "".join(map(chr, [0x2708, 0x20, 0x928, 0x92E, 0x938, 0x94D, 0x924, 0x947]))
+        + " caf"
+        + chr(0xE9)
+    )
+    assert redact(text) == text
+
+
+def test_log_file_is_json_lines_with_run_id_and_no_secret(tmp_path):
+    add_secret("super-secret-key-42")
+    OBSERVER.configure(tmp_path)
+    logs.setup("DEBUG", tmp_path / "logs")
+    with OBSERVER.run("test") as run_id:
+        logging.getLogger("t").info("calling with key super-secret-key-42")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+    lines = (tmp_path / "logs" / "assistant.log").read_text(encoding="utf-8").splitlines()
+    entry = json.loads(lines[-1])
+    assert entry["run_id"] == run_id and entry["level"] == "INFO"
+    assert "super-secret-key-42" not in lines[-1] and MASK in entry["message"]
+'@
+#<<<<< END STEP 4.20 <<<<< copy up to the line above
+You should see:    wrote tests/test_redact_and_logs.py
+
+--- STEP 4.21: tests/test_settings.py (91 lines) - tests for settings
+#>>>>> BEGIN STEP 4.21 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_settings.py' @'
+import logging
+import time
+
+import pytest
+
+from assistant.settings import SettingsError, SettingsManager, load
+
+
+def test_defaults_and_where_they_came_from(isolated):
+    settings, sources = load()
+    assert (settings.port, settings.log_level, settings.host) == (8080, "INFO", "0.0.0.0")
+    assert settings.data_dir == isolated["data"]
+    assert sources["port"] == "default" and sources["data_dir"] == "environment"
+
+
+def test_precedence_config_then_dotenv_then_environment_then_set(isolated, monkeypatch):
+    isolated["config"].write_text('port = 8001\nlog_level = "DEBUG"\ntimezone = "Asia/Kolkata"\n')
+    isolated["env"].write_text("ASSISTANT_PORT=8002\nASSISTANT_LOG_LEVEL=warning\n")
+    monkeypatch.setenv("ASSISTANT_PORT", "8003")
+    settings, sources = load(["port=8004"])
+    assert (settings.port, sources["port"]) == (8004, "--set")
+    assert (settings.log_level, sources["log_level"].startswith(".env")) == ("WARNING", True)
+    assert (settings.timezone, sources["timezone"].startswith("config file")) == ("Asia/Kolkata", True)
+
+
+def test_baseline_port_variable_and_assistant_port_wins(monkeypatch):
+    monkeypatch.setenv("PORT", "9100")
+    assert load()[0].port == 9100
+    monkeypatch.setenv("ASSISTANT_PORT", "9200")
+    assert load()[0].port == 9200
+
+
+def test_typo_gets_a_clear_error_with_a_suggestion(isolated):
+    isolated["config"].write_text('timezne = "Asia/Kolkata"\nport = "abc"\n')
+    with pytest.raises(SettingsError) as err:
+        load()
+    message = str(err.value)
+    assert "did you mean 'timezone'" in message and "config file" in message
+    assert "'port' = 'abc'" in message and "1 to 65535" in message
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("log_level", "LOUD"), ("timezone", "Asai/Kolkata"), ("data_dir", "relative/path"), ("port", "70000")],
+)
+def test_wrong_values_are_rejected(name, value):
+    with pytest.raises(SettingsError, match=name):
+        load([f"{name}={value}"])
+
+
+def test_secrets_only_from_env_and_never_shown(isolated):
+    isolated["config"].write_text('api_token = "from-the-config-file"\n')
+    with pytest.raises(SettingsError) as err:
+        load()
+    assert "is a secret" in str(err.value) and "from-the-config-file" not in str(err.value)
+    isolated["config"].unlink()
+    isolated["env"].write_text("ASSISTANT_API_TOKEN=tok-123456\n")
+    settings, _ = load()
+    assert settings.api_token.value == "tok-123456"
+    assert "tok-123456" not in repr(settings) and "tok-123456" not in str(settings.api_token)
+
+
+def test_reload_applies_live_settings_and_reports_restart_ones(isolated, caplog):
+    manager = SettingsManager()
+    seen = []
+    manager.subscribe(seen.append)
+    isolated["config"].write_text('log_level = "DEBUG"\nport = 9000\n')
+    with caplog.at_level(logging.INFO):
+        assert manager.reload() == {"log_level"}
+    assert manager.settings.log_level == "DEBUG" and manager.settings.port == 8080
+    assert "restart needed to apply: port" in caplog.text and seen[-1].log_level == "DEBUG"
+
+
+def test_bad_edit_while_running_keeps_previous_settings(isolated, caplog):
+    manager = SettingsManager()
+    isolated["config"].write_text('log_level = "LOUD"\n')
+    assert manager.reload() == set()
+    assert manager.settings.log_level == "INFO" and "change rejected" in caplog.text
+
+
+def test_watch_picks_up_a_file_change(isolated):
+    manager = SettingsManager()
+    manager.watch(interval=0.05)
+    try:
+        isolated["config"].write_text('timezone = "Asia/Kolkata"\n')
+        deadline = time.monotonic() + 5
+        while manager.settings.timezone != "Asia/Kolkata" and time.monotonic() < deadline:
+            time.sleep(0.05)
+    finally:
+        manager.stop()
+    assert manager.settings.timezone == "Asia/Kolkata"
+'@
+#<<<<< END STEP 4.21 <<<<< copy up to the line above
+You should see:    wrote tests/test_settings.py
+
+--- STEP 5: prove all 23 files are byte-for-byte identical to the original
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    '.env.example' = 'e8bedf795d347e414ab479f843a06b92b8801be4f98c52c95ee926a4f029acee'
+    '.gitignore' = '36215ab604ce0f5a2da3ef49faf702b40303dd374a0efb1a62b2f1dd2c6125bc'
+    'README.md' = '800b00bdc3a3e0be1bbc90e395c3b7d3da0b3bfa985d94ba8912489993c1f9db'
+    'docs/M1-design-note.md' = 'a31d1afad27686b6998bcf7a4655a11ccd592070f1a5f3eb48423c666fab991b'
+    'docs/M1-plan.md' = '8c80bd8126fe7933c6cbd8fe4cbf41ad88cd9db921cc044f192b2a6403ddc1b4'
+    'docs/gap-log.md' = '5461c75aa936a425c2d3be43d97b5dce76484d395a884d5cc409055e0dcd1479'
+    'pyproject.toml' = 'accde65f53bc04e12d3aad1e1b8983666db5e46588038be2ae057a9a33b45809'
+    'requirements-dev.txt' = '336e86ba55a1f09907b70cf510ecf8aca711a9a58b35019953447364fbd1324b'
+    'requirements.txt' = '660e137a86a0503c8aa9694ca68d16d3d368639ddb35e0c894f72fae4edd6383'
+    'src/assistant/__init__.py' = '5027f738f1d76e5567505af4d1b76b6026f6f84ec773456c4822c8e5899e3438'
+    'src/assistant/app.py' = '304ba9f4a49bc44feca2a3b65a16ec07f4731d19c9e4582ebc91e1229cae6486'
+    'src/assistant/logs.py' = '2ef6cdd8b63335009aa074b9864c8616e0a02e5f621a5b69256e6626ea84374a'
+    'src/assistant/models.py' = 'b9784818dfba05a38272327fd387cf9b60e1de7e553dc56682f095ee596d40e4'
+    'src/assistant/observe.py' = '08517812f0fe5fa3075c8ea26e9afb1193366f5abd59dde2a68af66bee11f52f'
+    'src/assistant/redact.py' = 'd14ee2300f7f05cb67a4a7f3114901e8c490eafcb18915924dffbdddd0eea390'
+    'src/assistant/settings.py' = 'dfeec3d232551e528355426419fb7236c99f1f61ccf70500b8997126c972cc71'
+    'src/main.py' = '6631990d7a5b7639759d8fd750336b69a235d2d9655e4fd759fadfea4ce9b145'
+    'tests/conftest.py' = '8294bd306cda7162235340c2e7b8b5deeb223170307762bb9d085748270c4cc5'
+    'tests/test_app.py' = '30121175a80542a55321b5cae86033178b85c26e2edf11bf277fb16a30a85ecf'
+    'tests/test_models.py' = '71d3f29195920443c7489e4b80c6e0f13d882a27e13ff23084eb055490c0bc49'
+    'tests/test_observe.py' = '6a00efc8f6c49bd932cb6b8a5e69498b28b8605a0c38a6c1be499661c30c028c'
+    'tests/test_redact_and_logs.py' = '0deb6a71ac0ef11683feeabb956147e6924d4de1bc405150e78ed53a19b01ac1'
+    'tests/test_settings.py' = 'd3bdb96e75905de9ff7acec39558f89091653dc8a471e560184426eb0d39fe16'
+}
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel" }
+    elseif ((Get-FileHash $p -Algorithm SHA256).Hash.ToLower() -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Paste their Step 4 blocks again, then Step 5." }
+Write-Host "All $($expected.Count) files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 23 files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, all tests and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+Invoke-Checked 'Formatting (ruff format --check)' { .\.venv\Scripts\python.exe -m ruff format --check . }
+Invoke-Checked 'Tests (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - Milestone 1 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, ... passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; open http://127.0.0.1:8080/health (shows {"status": "ok"}); Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: listening on http://127.0.0.1:8080
+
+--- STEP 7.2: review and commit (paste 'git status' first, check the list, then the rest)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M1: foundation - settings, logging, observability, models, tests"
+git push
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the files, the commit, then the push
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'src\main.py not found'           -> cd into the repository root, run Step 0 again.
+'Write-ProjectFile' not recognized -> the terminal was reopened: run Step 0 again.
+Could not create .venv             -> install Python 3.12, reopen VS Code, Step 0, Step 3.3.
+pip install failed                 -> check the internet/proxy, run Step 3.3 again.
+Step 5 says DIFFERENT or MISSING   -> paste that file's Step 4 block again, then Step 5.
+Option 1 finds 0 steps             -> fix the path on the first line of the Part B block.
+Original src\main.py              -> in %TEMP%\main.py.original-<date> (Step 2).
+
+END OF FILE
