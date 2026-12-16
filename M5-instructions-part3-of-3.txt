@@ -1,0 +1,1451 @@
+==============================================================================
+M5-instructions-part3-of-3.txt
+M5 - LLM gateway and first assistants - one gateway for every model call (LangChain + LangGraph), model catalog with prices, checked default model, retries and fallbacks, usage and cost records, four assistants  |  PART 3 OF 3
+==============================================================================
+Upgrades the project from M4 to M5. This part contains: Steps 0-7.2, 10 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M5-instructions-part3-of-3.txt.
+  2. In VS Code open the repository (on your milestone-5 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M5-instructions-part3-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.10: README.md - CHANGED in M5 (replaces the old file), 122 lines. adds the Assistants and LLM gateway (M5) section
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Data (M2)
+
+Everything is stored in one SQLite file, `assistant.db`, in the data folder. It is created and upgraded
+automatically (a backup is saved in `backups\` first). Link rules, conflict rules, history and how long
+data is kept are explained in plain terms in `docs/data-rules.md`.
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py db status       # database version and record counts
+.\.venv\Scripts\python.exe src\main.py db migrate 1    # go back to schema version 1 (db migrate = latest)
+.\.venv\Scripts\python.exe src\main.py db retention    # what the next clean-up would remove
+.\.venv\Scripts\python.exe src\main.py db purge        # run the clean-up now
+.\.venv\Scripts\python.exe src\main.py search ghee     # full-text search in notes, tasks, messages
+```
+
+`trash_days` (default 30) and `history_days` (default 365) are settings like the others and change live.
+
+## Local API (M3)
+
+The service (`python src\main.py`) now serves the local API. Open **http://127.0.0.1:8080/docs** to try it in the
+browser: click **Authorize** and paste your token (`ASSISTANT_API_TOKEN` in `.env`). Rules for clients - errors,
+`If-Match`, `Idempotency-Key`, limits, workspaces, repeating events, hooks and versions - are in `docs/api-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/tasks -Headers $h
+```
+
+M3 settings (all change while running): `workspaces` (folders the assistant may touch, e.g.
+`workspaces = ['C:\Users\me\Work']`), `rate_limit_per_minute` (600), `max_request_bytes` (1048576), `hook_command`.
+
+## Background work (M4)
+
+Slow work runs in the background and survives restarts: reminders, a daily briefing, clean-ups and file
+imports. Open **http://127.0.0.1:8080/status** and paste your token to watch everything live. Rules - kinds,
+priorities, retries, dead jobs, missed runs, schedules, uploads, streams and cache - are in `docs/jobs-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+$b = '{"kind": "briefing", "at": "2026-12-21T07:00", "repeat": {"freq": "daily"}}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/schedules -Method Post -Headers $h -Body $b -ContentType "application/json"
+Invoke-RestMethod http://127.0.0.1:8080/v1/jobs -Headers $h
+```
+
+M4 settings (all change while running): `max_background_jobs` (2), `job_max_attempts` (5),
+`job_retry_seconds` (10), `max_upload_bytes` (209715200).
+
+## Assistants and the LLM gateway (M5)
+
+Put your Claude key in `.env` as `ANTHROPIC_API_KEY=...` (the M1 line `ASSISTANT_LLM_API_KEY=...` works too).
+Every model call goes through one gateway: checked default model, retries, fallbacks, a record of every try
+with its cost. Rules - keys, models and prices, retries and fallbacks, assistants, memory - are in
+`docs/llm-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+$b = '{"assistant": "calendar", "message": "What is on my calendar tomorrow?"}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/chat -Method Post -Headers $h -Body $b -ContentType "application/json"
+python src\main.py llm usage        # total cost so far
+python src\main.py llm default      # which model is used unless told otherwise
+```
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. The setup
+creates a `.env` in the repository folder if there is none (it never overwrites yours). Put
+your keys there, one per line: `ASSISTANT_API_TOKEN=...` and `ASSISTANT_LLM_API_KEY=...`.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Design: `docs/M1-design-note.md`, `docs/data-rules.md`, `docs/api-rules.md`. Plans and decisions: `docs/M1-plan.md`, `docs/M2-plan.md`, `docs/M3-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.11: docs/M5-plan.md - NEW, 33 lines. the one-page M5 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'docs/M5-plan.md' @'
+# M5 plan (written before coding)
+
+**Goal:** every model call goes through one gateway of our own (LangChain + LangGraph) that handles keys,
+prices, a checked default model, retries and fallbacks, and records every try with its cost; four
+assistants (general, personalised, calendar, tasks) use it and change data only through the M3 services.
+
+## Risks
+- A key leaking into code, the database, logs, observability, an error message or an API answer
+  (also a key the user pastes into a chat, or one a provider echoes in an error).
+- Retries that hide failures, or fall back to a model that is far more expensive without anyone knowing.
+- An assistant guessing ("the report" when three things match) or acting twice after a restart.
+- Long conversations: cost growing with every turn, and a shortened history dropping a rule stated early.
+- Tests that quietly call a real model (cost, flaky, need a key).
+- New packages clashing with the M3 pins, or LangChain sending data out (LangSmith tracing).
+
+## Assumptions
+- The user has an Anthropic key in .env (ANTHROPIC_API_KEY or ASSISTANT_LLM_API_KEY); a second provider
+  (OpenAI) is optional and only used if its package is installed and a key is set.
+- Prices come from the provider's public list and are entered in the catalog; they can change, so the
+  catalog is editable. Cost = tokens reported by the provider x catalog price.
+- One turn at a time per conversation is enough; turns run as M4 jobs so the work limiter applies.
+
+## Not clear from the brief (decided, see gap-log.md rows 35-44)
+- What "notably stronger or more expensive" means (higher tier, or at least twice the price per token).
+- Which failures are retried and which fall back (settings, with defaults in docs/llm-rules.md).
+- Where the default model lives (the database, changed only through the checked route/command).
+- How much history to send (llm_history_tokens) and how to keep stated rules (saved preferences + pinning).
+
+## Done when
+- Tests with scripted models (no live model, no network) cover retry, fallback, the exhausted error,
+  default-model checks and warnings, cost and the total, keys never shown or stored, and the assistants.
+- All M1-M4 tests still pass; the real service with the real Anthropic client (against a local stand-in
+  for the API) shows retries, fallback, tools, restart, offline reading and the key nowhere.
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote docs/M5-plan.md
+
+--- STEP 4.12: docs/gap-log.md - CHANGED in M5 (replaces the old file), 48 lines. adds the M5 decisions (rows 35-44)
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+| 10 | Database tooling | Python's built-in `sqlite3` and a small migration list (up and down) - no ORM or new packages needed |
+| 11 | Delete behaviour | trash first (soft delete); a project's tasks go with it, its notes and events are only unlinked (docs/data-rules.md) |
+| 12 | Two writers on one record | merge changes to different fields; same field -> `ConflictError` with both values, nothing lost |
+| 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
+| 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
+| 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+| 16 | Secrets template | no `.env.example` in git (owner's choice); setup creates a local `.env` with empty key slots if none exists, README lists the keys |
+| 17 | Web framework | FastAPI + uvicorn (pinned); docs page files from `swagger_ui_bundle`, so nothing loads from the internet |
+| 18 | Clashing events | allowed and saved; the answer lists the clashes (people do double-book) |
+| 19 | Out-of-date copy | `If-Match: <version>` required for changes; M2 merge rule for different fields, 409 for the same field |
+| 20 | Retried requests | `Idempotency-Key` on creates, remembered 1 day in SQLite; same key + other body = 422 |
+| 21 | Limits | 1 MiB per request (413), 600 requests per minute per client (429 + Retry-After); both settings |
+| 22 | File boundary | deny by default: only folders in `workspaces`, checked after resolving `..` and links |
+| 23 | Repeat rules | daily/weekly/monthly at the same local time in the event's zone; one-off moves max 30 days |
+| 24 | Baseline GET | `/health` and `/` answer `{"status": "ok"}`; other non-API GETs too, as the baseline did |
+| 25 | Hooks | one `hook_command`, background, 30 s limit, JSON on stdin, no secrets in its environment |
+| 26 | Where the queue lives | SQLite (M2 database, migration 4); each worker thread has its own connection |
+| 27 | Jobs that keep failing | retried after 10, 20, 40 s ... (max 1 h), then "dead": kept, shown, sent to hooks, retry by hand |
+| 28 | How much runs at once | `max_background_jobs` (default 2, live); requests never wait for jobs |
+| 29 | Missed while off | reminders late (marked), alerts dropped after 15 min (reason kept), briefings and clean-ups merged |
+| 30 | Time zone of schedules | `local` follows the `timezone` setting (travel); a named zone stays fixed; same clock time across DST |
+| 31 | Streaming technology | Server-Sent Events (`text/event-stream`), not WebSocket: one direction is all M4 needs |
+| 32 | What may be uploaded | txt, md, csv, json, pdf, png, jpg up to 200 MB; content must match the name; programs/archives refused |
+| 33 | What is cached | only calendar answers, max 5 min, dropped as soon as any event changes |
+| 34 | Stretch | pause/resume per kind and "why" on every job done; moving heavy steps to another process not done (threads suffice so far: slowest request 7 ms with the queue full) |
+| 35 | Where the Claude key goes | .env: ANTHROPIC_API_KEY (usual name), ASSISTANT_ANTHROPIC_API_KEY or the M1 ASSISTANT_LLM_API_KEY |
+| 36 | "Notably stronger or more expensive" | a higher strength tier, or at least twice the price per token; both give a warning to confirm |
+| 37 | "Unavailable" | not in the catalog, disabled, provider package missing, no key, or the provider says it does not exist |
+| 38 | Which failures retry / fall back | settings llm_retry_on / llm_fallback_on; bad_request stops at once (retrying cannot fix it) |
+| 39 | Where the default model lives | the database, changed only by the checked route or command (a file edit would skip the checks) |
+| 40 | Second provider | OpenAI is supported if langchain-openai is installed and OPENAI_API_KEY is set; not installed by default (keeps M5 light); tests cover provider fallback with a fake provider |
+| 41 | How chats use M4 | each turn is an "assistant" job: limiter, feed, cancel; tried once, never re-run after a crash |
+| 42 | Shortened history | newest messages within llm_history_tokens + old user messages stating a rule + saved preferences |
+| 43 | Comparing wordings | prompt versions per assistant; replies record the version; thumbs up/down and cost per version |
+| 44 | Stretch | per-assistant style and model, and "which model handled a request and why" are done |
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.13: docs/llm-rules.md - NEW, 80 lines. rules: keys, models and prices, default-model checks, retries and fallbacks, records and cost, assistants, memory
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'docs/llm-rules.md' @'
+# LLM gateway and assistants - rules (M5)
+
+## Keys
+- Put the Claude key in `.env`: `ANTHROPIC_API_KEY=...` (or `ASSISTANT_ANTHROPIC_API_KEY`, or the M1
+  `ASSISTANT_LLM_API_KEY`). Keys are only read from `.env` or environment variables.
+- A key is passed to the provider client and nowhere else: it is masked (`********`) in logs, observability,
+  stored model calls, conversations, job records and every API answer. `/v1/llm/providers` only says
+  `"key": "set"` or `"missing"`. A key pasted into a chat is masked before it is stored or sent to a model.
+- Hook scripts (M3) never receive any key. LangSmith tracing is switched off: only model calls leave the machine.
+
+## Models
+- The catalog (`GET /v1/llm/models`, `python src\main.py llm models`) lists each model: provider, prices in
+  US dollars per million input/output tokens (Anthropic's list of 2026-12-16), strength tier 1-5, enabled.
+  Add one with `POST /v1/llm/models`, change prices or disable with `PATCH /v1/llm/models/<id>`.
+- `GET /v1/llm/providers` lists the providers, whether each can be used now and why not, and their models.
+- Default model: `claude-haiku-5-5` (fast, cheapest). Change it with `PUT /v1/llm/default` or
+  `python src\main.py llm default <model>`. The change is checked first:
+  - stopped (422 `model_unavailable`) if the model is not in the catalog, disabled, its provider package is
+    missing, no key is set, or the provider says the model does not exist (a free check);
+  - warned (409 `confirm_needed`) if it is a higher tier or costs at least twice as much per token;
+    send `confirm: true` (or add `yes` on the command line) to go ahead.
+  The same checks apply to a model asked for in one chat (`model`) or set for one assistant.
+  The default model cannot be disabled; `POST /v1/llm/check` shows the result without changing anything.
+
+## Retries and fallbacks (all settings, change while running)
+| Setting | Default | Meaning |
+|---|---|---|
+| llm_timeout_seconds | 60 | a call taking longer is a `timeout` failure |
+| llm_retries | 2 | extra tries on the same model, for the failures in llm_retry_on |
+| llm_retry_wait_seconds | 2 | wait before the first retry, doubling; a provider's retry-after wins |
+| llm_retry_on | timeout, rate_limit, overloaded, server_error, connection, bad_output | retried on the same model |
+| llm_fallback_on | all except bad_request | then move on to the next model |
+| llm_fallbacks | claude-sonnet-5-5 | the models tried next, in this order (any provider) |
+
+Failure kinds: timeout, rate_limit (429), overloaded (529), server_error (5xx), connection (no network),
+bad_output (empty answer), auth (401/403), credit (credit or spend limit used up), not_found (404),
+bad_request (other 4xx: the request itself is wrong, so it stops at once). A model that cannot be used
+(disabled, no key, package missing) is skipped and the skip is recorded.
+When everything has been tried: **503 `llm_exhausted`**, whose message and `details.tried` list every model
+with the failures it had, e.g. `claude-haiku-5-5: timeout, timeout, timeout; claude-sonnet-5-5: credit`.
+
+## Records and cost
+- Every try (ok, failed, skipped) is stored: request id, attempt, model, provider, why that model (default,
+  asked for, fallback N, retry N), input messages, output, input/output tokens, cost, time, failure kind.
+  `GET /v1/llm/calls`, and `GET /v1/llm/requests/<id>` says which model handled a request and why.
+- Cost = input tokens x input price + output tokens x output price (Haiku 5.5: higher prices for a prompt
+  over 100,000 tokens). Failed tries cost 0 (providers do not bill them).
+- Total: `GET /v1/llm/usage` (or `python src\main.py llm usage`), optionally `since`/`until` and
+  `by=model|assistant|day|provider|status|prompt`, plus the five most expensive requests (long histories
+  are why "simple" questions can cost more: the whole history is input each time).
+- Records are kept for `history_days`.
+
+## Assistants
+| Name | Does | Tools (all through the M3 services) |
+|---|---|---|
+| general | chats and answers | none |
+| personal | knows and saves your preferences | remember, forget, list_memories |
+| calendar | looks at and changes the calendar | agenda, find_events, create_event, move_event, cancel_event, remember |
+| tasks | looks at and changes tasks | list_tasks, find_tasks, create_task, update_task, remember |
+
+- `POST /v1/chat {"assistant", "message", "conversation_id"?, "model"?, "wait"?}` runs one turn as an M4
+  job (kind `assistant`, priority 2): the work limiter, `/v1/progress` and cancel apply. It is tried once
+  (the gateway already retried), and after a stop or crash it is cancelled, never re-run on its own.
+- Each assistant is a LangGraph loop: model -> tools -> model, at most `llm_max_steps` model calls.
+  Tool errors go back to the model as text. When several items match, the assistant asks which one.
+- Memory: conversations live in SQLite, so they continue after a restart and can be read with no
+  connection (`GET /v1/conversations`, `/v1/conversations/<id>/messages`). Each turn sends the newest
+  messages within `llm_history_tokens`; older user messages that state a rule ("remember", "never",
+  "always", "I prefer", "from now on") are kept; saved preferences (`/v1/memories`) are sent to every
+  assistant every time.
+- Wording: each assistant's instructions are versioned (`GET/POST /v1/assistants/<name>/prompts`); every
+  reply records its version; rate replies with `POST /v1/messages/<id>/feedback` and compare versions by
+  replies, thumbs up/down and average cost. Go back with `PUT /v1/assistants/<name> {"prompt_version": 1}`.
+- Per-assistant style and model (stretch): `PUT /v1/assistants/<name> {"style": "short answers"}` and
+  `{"model": "claude-sonnet-5-5"}` (checked like the default; `null` = use the default again).
+
+## Observability
+`llm.call` for every try (model, status, tokens, `cost_usd`, `duration_ms`, failure kind), `llm.exhausted`,
+`llm.default_changed`, `assistant.turn` (tools used, model calls, cost) - in the M1 run records; the
+progress feed (`/v1/progress`) shows `llm` messages live.
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote docs/llm-rules.md
+
+--- STEP 4.14: src/assistant/api_llm.py - NEW, 235 lines. M5 routes: chat, conversations, feedback, assistants, prompts, providers, models, default, usage
+#>>>>> BEGIN STEP 4.14 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api_llm.py' @'
+"""M5 routes: the LLM gateway (providers, models, default, usage) and the assistants (chat, history, prompts).
+
+POST /v1/chat runs one assistant turn as an M4 job (work limiter, progress feed, cancel) and waits for it;
+wait=false returns the job at once. Conversations, transcripts and costs are read from SQLite, so they work
+with no connection. No response ever contains a key: providers only say whether one is set.
+"""
+
+import time
+from collections.abc import Callable
+from typing import Any, Literal
+
+from fastapi import APIRouter, FastAPI, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .assistants import MAX_MESSAGE
+from .jobs import JobSystem
+from .redact import redact
+from .services import ServiceError
+from .settings import Settings
+
+WAIT_LIMIT = 600  # seconds POST /v1/chat waits before answering "still running" (the turn goes on)
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ChatIn(Strict):
+    assistant: Literal["general", "personal", "calendar", "tasks"] = "general"
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE, examples=["Move my 10:00 meeting to 15:00"])
+    conversation_id: str | None = Field(None, description="continue this conversation; empty = start a new one")
+    model: str | None = Field(None, description="use this model for this turn instead of the default")
+    wait: bool = Field(True, description="false: return the job at once and follow it on /v1/progress")
+
+
+class ModelIn(Strict):
+    id: str = Field(examples=["claude-sonnet-5-5"])
+    provider: str = "anthropic"
+    label: str | None = None
+    input_price: float = Field(ge=0, description="US dollars per million input tokens")
+    output_price: float = Field(ge=0, description="US dollars per million output tokens")
+    long_threshold: int | None = None
+    long_input_price: float | None = None
+    long_output_price: float | None = None
+    tier: int = Field(2, ge=1, le=5, description="strength: 1 light ... 5 strongest (used for warnings)")
+    enabled: bool = True
+    notes: str = ""
+
+
+class ModelChange(Strict):
+    label: str | None = None
+    input_price: float | None = Field(None, ge=0)
+    output_price: float | None = Field(None, ge=0)
+    long_threshold: int | None = None
+    long_input_price: float | None = None
+    long_output_price: float | None = None
+    tier: int | None = Field(None, ge=1, le=5)
+    enabled: bool | None = None
+    notes: str | None = None
+
+
+class DefaultIn(Strict):
+    model: str
+    confirm: bool = Field(False, description="true = change it even though it is stronger or more expensive")
+
+
+class CheckIn(Strict):
+    model: str
+    against: str | None = None
+
+
+class AssistantChange(Strict):
+    model: str | None = Field(None, description="this assistant's own model; null = use the default model")
+    style: str | None = Field(None, max_length=500, examples=["short answers, no lists"])
+    prompt_version: int | None = Field(None, ge=1, description="which version of its wording to use")
+    confirm: bool = False
+
+
+class PromptIn(Strict):
+    text: str = Field(min_length=20, max_length=8000)
+    note: str = Field("", max_length=500, examples=["shorter answers, asks before guessing"])
+
+
+class FeedbackIn(Strict):
+    rating: Literal["up", "down"]
+    reason: str = Field("", max_length=1000)
+
+
+class Relayed(ServiceError):
+    """An error raised inside a job, passed on to the caller with its own status and code."""
+
+    def __init__(self, status: int, code: str, message: str, details: dict[str, Any]) -> None:
+        super().__init__(message, details)
+        self.status, self.code = status, code
+
+
+def install(app: FastAPI, v1: APIRouter, jobs: JobSystem, settings: Callable[[], Settings]) -> None:
+    helpers = jobs.assistants
+    gateway = helpers.gateway
+
+    # ---------------------------------------------------------------- chat and conversations
+    @v1.post("/chat", tags=["assistants"])
+    def chat(body: ChatIn) -> Any:
+        """One turn with an assistant. Errors keep their meaning: 422 model_unavailable, 503 llm_exhausted
+        (every retry and fallback used up; details.tried lists them), 502 llm_failed."""
+        if body.model:
+            checked = gateway.check(body.model, probe=False)
+            if not checked["ok"]:
+                raise Relayed(422, "model_unavailable", "; ".join(checked["problems"]), checked)
+        if body.conversation_id:
+            helpers.services.get("conversation", body.conversation_id)
+        payload = {**body.model_dump(exclude={"wait"}), "message": redact(body.message)}  # keys never stored
+        job = jobs.enqueue("assistant", payload)
+        if not body.wait:
+            return JSONResponse(
+                {
+                    "job_id": job["id"],
+                    "status": job["status"],
+                    "why": job["why"],
+                    "follow": f"/v1/jobs/{job['id']} or the live feed /v1/progress",
+                },
+                status_code=202,
+            )
+        end = time.monotonic() + WAIT_LIMIT
+        while time.monotonic() < end:
+            job = jobs.get(job["id"])
+            if job["status"] == "done":
+                return {**job["result"], "job_id": job["id"]}
+            if job["status"] == "dead":
+                e = job["errors"][-1]
+                raise Relayed(
+                    e.get("status", 500),
+                    e.get("code", "assistant_failed"),
+                    e.get("message", e["error"]),
+                    {**e.get("details", {}), "job_id": job["id"]},
+                )
+            if job["status"] == "cancelled":
+                raise Relayed(409, "cancelled", job["why"], {"job_id": job["id"]})
+            time.sleep(0.1)
+        return JSONResponse(
+            {"job_id": job["id"], "status": job["status"], "why": "still running; follow the job"}, status_code=202
+        )
+
+    @v1.get("/conversations", tags=["assistants"])
+    def conversations() -> Any:
+        """Every conversation, newest first (works offline)."""
+        return helpers.conversations()
+
+    @v1.get("/conversations/{conversation_id}/messages", tags=["assistants"])
+    def transcript(conversation_id: str) -> Any:
+        """The whole conversation, with which assistant, wording version, models and cost made each reply."""
+        return helpers.transcript(conversation_id)
+
+    @v1.post("/messages/{message_id}/feedback", tags=["assistants"])
+    def feedback(message_id: str, body: FeedbackIn) -> Any:
+        """Rate an assistant reply (thumbs up/down and why); shown per wording version."""
+        return helpers.rate(message_id, body.rating, body.reason)
+
+    # ---------------------------------------------------------------- assistants and their wording
+    @v1.get("/assistants", tags=["assistants"])
+    def assistants() -> Any:
+        return helpers.every()
+
+    @v1.put("/assistants/{name}", tags=["assistants"])
+    def configure(name: str, body: AssistantChange) -> Any:
+        """Change an assistant's own model (checked like the default), style, or wording version."""
+        changes = {k: getattr(body, k) for k in body.model_fields_set if k != "confirm"}
+        return helpers.configure(name, changes, body.confirm)
+
+    @v1.get("/assistants/{name}/prompts", tags=["assistants"])
+    def prompts(name: str) -> Any:
+        """Every version of the assistant's wording, with replies, ratings and average cost - to compare them."""
+        return helpers.prompts(name)
+
+    @v1.post("/assistants/{name}/prompts", tags=["assistants"], status_code=201)
+    def add_prompt(name: str, body: PromptIn) -> Any:
+        """A new version of the wording; it is used from now on (go back with PUT prompt_version)."""
+        return helpers.add_prompt(name, body.text, body.note)
+
+    # ---------------------------------------------------------------- the gateway
+    @v1.get("/llm/providers", tags=["llm"])
+    def providers() -> Any:
+        """Providers, whether each can be used now (package installed, key set - never the key) and its models."""
+        return gateway.providers_list()
+
+    @v1.get("/llm/models", tags=["llm"])
+    def models() -> Any:
+        """The catalog: every model with provider, prices per million tokens, strength tier, enabled, default."""
+        return gateway.models()
+
+    @v1.post("/llm/models", tags=["llm"], status_code=201)
+    def add_model(body: ModelIn) -> Any:
+        values = body.model_dump(exclude={"id"}, exclude_none=True)
+        values["label"] = values.get("label") or body.id
+        return gateway.add_model(body.id, values)
+
+    @v1.patch("/llm/models/{model_id}", tags=["llm"])
+    def update_model(model_id: str, body: ModelChange) -> Any:
+        """Change prices, tier, label or enable/disable (the default model cannot be disabled)."""
+        return gateway.update_model(model_id, body.model_dump(exclude_unset=True))
+
+    @v1.get("/llm/default", tags=["llm"])
+    def get_default() -> Any:
+        return {"default": gateway.default(), "fallbacks": list(settings().llm_fallbacks)}
+
+    @v1.put("/llm/default", tags=["llm"])
+    def set_default(body: DefaultIn) -> Any:
+        """Checked first: 422 if unknown/disabled/no key/not offered; 409 confirm_needed if notably stronger or
+        more expensive (send confirm: true to go ahead)."""
+        return gateway.set_default(body.model, body.confirm)
+
+    @v1.post("/llm/check", tags=["llm"])
+    def check(body: CheckIn) -> Any:
+        """What would happen if this model were used: problems (stop) and warnings, without changing anything."""
+        return gateway.check(body.model, body.against)
+
+    @v1.get("/llm/usage", tags=["llm"])
+    def usage(
+        since: str | None = None,
+        until: str | None = None,
+        by: Literal["model", "assistant", "day", "provider", "status", "prompt"] = "model",
+    ) -> Any:
+        """Total cost and tokens (all tries, failed ones too), grouped, plus the most expensive requests."""
+        return gateway.usage(since, until, by)
+
+    @v1.get("/llm/requests/{request_id}", tags=["llm"])
+    def request(request_id: str) -> Any:
+        """Which model handled one request and why, with every try before it."""
+        return gateway.request(request_id)
+
+    @v1.get("/llm/calls", tags=["llm"])
+    def calls(turn_id: str | None = None, limit: int = Query(20, ge=1, le=500)) -> Any:
+        """The stored record of each model call: input, output, tokens, cost, time, failure kind, reason."""
+        return gateway.calls(turn_id=turn_id, limit=limit)
+'@
+#<<<<< END STEP 4.14 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api_llm.py
+
+--- STEP 4.15: src/assistant/db.py - CHANGED in M5 (replaces the old file), 236 lines. adds migration 5: model catalog with prices, default model, model-call records, prompt versions, replies, ratings
+#>>>>> BEGIN STEP 4.15 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/db.py' @'
+"""SQLite database: connection, transactions and versioned schema migrations (up and down).
+
+The schema version lives in PRAGMA user_version. Each migration runs in one transaction, so a
+crash or power cut leaves the database at the old or the new version, never in between.
+A copy of the database is saved in <data_dir>/backups before any version change.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+KEEP_BACKUPS = 5
+_COMMON = "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, deleted_at TEXT"
+
+
+class DatabaseError(RuntimeError):
+    """The database cannot be used as it is; the message says why and what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    up: str
+    down: str
+
+
+MIGRATIONS = [
+    Migration(
+        1,
+        "initial tables",
+        f"""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, {_COMMON});
+CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT, done INTEGER NOT NULL DEFAULT 0, {_COMMON});
+CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', {_COMMON});
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE messages (id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')), content TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL DEFAULT '{{}}', {_COMMON});
+CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at TEXT, {_COMMON});
+CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, op TEXT NOT NULL, data TEXT NOT NULL, changed_at TEXT NOT NULL);
+CREATE INDEX history_record ON history (kind, record_id, version);
+CREATE INDEX tasks_project ON tasks (project_id);
+CREATE INDEX events_project ON events (project_id);
+CREATE INDEX notes_project ON notes (project_id);
+CREATE INDEX messages_conversation ON messages (conversation_id);
+CREATE VIRTUAL TABLE search_index USING fts5(kind UNINDEXED, record_id UNINDEXED, title, body,
+    tokenize = 'unicode61 remove_diacritics 2');
+""",
+        """
+DROP TABLE search_index; DROP TABLE history; DROP TABLE memories; DROP TABLE workflows; DROP TABLE messages;
+DROP TABLE conversations; DROP TABLE notes; DROP TABLE events; DROP TABLE tasks; DROP TABLE projects;
+""",
+    ),
+    Migration(
+        2,
+        "tasks: done flag becomes status (open / done / cancelled), existing data converted",
+        """
+ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled'));
+UPDATE tasks SET status = CASE WHEN done THEN 'done' ELSE 'open' END;
+ALTER TABLE tasks DROP COLUMN done;
+UPDATE history SET data = json_set(json_remove(data, '$.done'), '$.status',
+    CASE WHEN json_extract(data, '$.done') THEN 'done' ELSE 'open' END) WHERE kind = 'task';
+""",
+        """
+ALTER TABLE tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET done = (status = 'done');
+ALTER TABLE tasks DROP COLUMN status;
+UPDATE history SET data = json_set(json_remove(data, '$.status'), '$.done',
+    json_extract(data, '$.status') = 'done') WHERE kind = 'task';
+""",
+    ),
+    Migration(
+        3,
+        "events: time zone, repeat rule and exceptions; remembered request keys (safe retries)",
+        """
+ALTER TABLE events ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+ALTER TABLE events ADD COLUMN recurrence TEXT;
+ALTER TABLE events ADD COLUMN exceptions TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE idempotency (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL);
+""",
+        """
+DROP TABLE idempotency;
+ALTER TABLE events DROP COLUMN exceptions;
+ALTER TABLE events DROP COLUMN recurrence;
+ALTER TABLE events DROP COLUMN timezone;
+UPDATE history SET data = json_remove(data, '$.timezone', '$.recurrence', '$.exceptions') WHERE kind = 'event';
+""",
+    ),
+    Migration(
+        4,
+        "background work: job queue, schedules, resumable uploads, paused queue parts",
+        """
+CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 5, status TEXT NOT NULL
+    CHECK (status IN ('queued', 'running', 'done', 'dead', 'cancelled', 'dropped')),
+    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, run_after TEXT NOT NULL,
+    created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, reason TEXT, errors TEXT NOT NULL DEFAULT '[]',
+    result TEXT, progress REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
+    schedule_id TEXT, due_at TEXT);
+CREATE INDEX jobs_ready ON jobs (status, priority, run_after);
+CREATE TABLE schedules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    start_at TEXT NOT NULL, timezone TEXT NOT NULL, recurrence TEXT, next_run_at TEXT, last_due_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE uploads (id TEXT PRIMARY KEY, filename TEXT NOT NULL, size INTEGER NOT NULL,
+    content_type TEXT NOT NULL, sha256 TEXT, received INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+    detail TEXT, job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE queue_paused (kind TEXT PRIMARY KEY, paused_at TEXT NOT NULL);
+""",
+        "DROP TABLE queue_paused; DROP TABLE uploads; DROP TABLE schedules; DROP TABLE jobs;",
+    ),
+    Migration(
+        5,
+        "LLM gateway and assistants: model catalog with prices, default model, usage records, prompt versions",
+        # Prices in US dollars per million tokens, from Anthropic's price list on 2026-12-16; change them with
+        # PATCH /v1/llm/models/<id>. tier = strength (1 = light ... 4 = strongest), used for the warnings.
+        # Haiku 5.5 costs more when one prompt is over 100,000 tokens (long_*).
+        """
+CREATE TABLE llm_models (id TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL,
+    input_price REAL NOT NULL CHECK (input_price >= 0), output_price REAL NOT NULL CHECK (output_price >= 0),
+    long_threshold INTEGER, long_input_price REAL, long_output_price REAL,
+    tier INTEGER NOT NULL DEFAULT 2 CHECK (tier BETWEEN 1 AND 5), enabled INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+INSERT INTO llm_models VALUES
+    ('claude-haiku-5-5', 'anthropic', 'Claude Haiku 5.5', 0.10, 0.50, 100000, 0.50, 2.50, 1, 1,
+     'fast and cheapest', '2026-12-16T00:00:00+00:00'),
+    ('claude-sonnet-5-5', 'anthropic', 'Claude Sonnet 5.5', 2.00, 10.00, NULL, NULL, NULL, 2, 1,
+     'balanced', '2026-12-16T00:00:00+00:00'),
+    ('claude-opus-5-5', 'anthropic', 'Claude Opus 5.5', 4.00, 20.00, NULL, NULL, NULL, 3, 1,
+     'strong', '2026-12-16T00:00:00+00:00'),
+    ('claude-fable-5-2', 'anthropic', 'Claude Fable 5.2', 8.00, 40.00, NULL, NULL, NULL, 4, 1,
+     'strongest, most expensive', '2026-12-16T00:00:00+00:00');
+CREATE TABLE llm_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO llm_state VALUES ('default_model', 'claude-haiku-5-5');
+CREATE TABLE llm_calls (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    turn_id TEXT, assistant TEXT, conversation_id TEXT, prompt_version INTEGER, model TEXT NOT NULL,
+    provider TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'skipped')),
+    error_kind TEXT, error TEXT, input TEXT NOT NULL, output TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, latency_ms REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL);
+CREATE INDEX llm_calls_request ON llm_calls (request_id, attempt);
+CREATE INDEX llm_calls_time ON llm_calls (created_at);
+CREATE TABLE prompts (assistant TEXT NOT NULL, version INTEGER NOT NULL, text TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY (assistant, version));
+CREATE TABLE assistants (name TEXT PRIMARY KEY, model TEXT, style TEXT NOT NULL DEFAULT '',
+    prompt_version INTEGER, updated_at TEXT NOT NULL);
+CREATE TABLE replies (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL, assistant TEXT NOT NULL, prompt_version INTEGER NOT NULL, turn_id TEXT NOT NULL,
+    models TEXT NOT NULL, cost REAL NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE feedback (message_id TEXT PRIMARY KEY REFERENCES replies(message_id) ON DELETE CASCADE,
+    rating TEXT NOT NULL CHECK (rating IN ('up', 'down')), reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+""",
+        "DROP TABLE feedback; DROP TABLE replies; DROP TABLE assistants; DROP TABLE prompts; DROP TABLE llm_calls; "
+        "DROP TABLE llm_state; DROP TABLE llm_models;",
+    ),
+]
+LATEST = MIGRATIONS[-1].version
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    """Open the database with the settings every connection needs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # enforce the link rules
+    conn.execute("PRAGMA journal_mode = WAL")  # readers never block the writer; crash-safe
+    conn.execute("PRAGMA synchronous = FULL")  # a committed change survives a power cut
+    conn.execute("PRAGMA busy_timeout = 10000")  # a second writer waits instead of failing
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """All or nothing: commit at the end, roll back on any error (or a crash)."""
+    conn.execute("BEGIN IMMEDIATE")  # take the write lock now, so read-check-write is safe
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def backup(conn: sqlite3.Connection, folder: Path, label: str) -> Path:
+    """Copy the whole database to folder; keep only the newest KEEP_BACKUPS copies."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"assistant-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{label}.db"
+    with sqlite3.connect(target) as copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("assistant-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink()
+    return target
+
+
+def migrate(conn: sqlite3.Connection, target: int = LATEST, backup_dir: Path | None = None) -> list[str]:
+    """Move the schema to version target (up or down), one step per transaction. Returns what was done."""
+    current = current_version(conn)
+    if current > LATEST:
+        raise DatabaseError(
+            f"the database is at version {current}, but this program only knows up to version {LATEST}. "
+            "Use a newer version of the program; nothing was changed."
+        )
+    if not 0 <= target <= LATEST:
+        raise DatabaseError(f"unknown database version {target}; valid versions are 0 to {LATEST}")
+    if current != target and current > 0 and backup_dir is not None:
+        backup(conn, backup_dir, f"v{current}")
+    done = []
+    steps = MIGRATIONS[current:target] if target > current else reversed(MIGRATIONS[target:current])
+    for step in steps:
+        sql, new = (step.up, step.version) if target > current else (step.down, step.version - 1)
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {new};\nCOMMIT;")
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise DatabaseError(f"migration to version {new} failed and was undone: {exc}") from exc
+        done.append(f"{'up' if target > current else 'down'} to version {new}: {step.name}")
+    return done
+'@
+#<<<<< END STEP 4.15 <<<<< copy up to the line above
+You should see:    wrote src/assistant/db.py
+
+--- STEP 4.16: src/assistant/hooks.py - CHANGED in M5 (replaces the old file), 73 lines. hook scripts never receive any API key (also the new key names)
+#>>>>> BEGIN STEP 4.16 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/hooks.py' @'
+"""Event hooks: tell the user's own local script when tasks or events change.
+
+Setting `hook_command` (for example: py C:\\scripts\\on_change.py). After every task or event
+create / update / delete, the command runs in the background with the change as JSON on stdin and
+the event name in the ASSISTANT_EVENT environment variable (e.g. task.updated). A slow or failing
+script never blocks or breaks the request: it is stopped after TIMEOUT seconds, and every run is
+recorded through the observability system. Secrets are removed from the script's environment.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .observe import OBSERVER
+from .settings import PLAIN_KEYS, PREFIX, SECRETS
+
+log = logging.getLogger(__name__)
+TIMEOUT = 30
+
+
+class Hooks:
+    def __init__(self, command: Callable[[], str]) -> None:
+        self.command = command  # read on every change, so editing the setting applies live
+
+    def emit(self, event: str, record: dict[str, Any]) -> threading.Thread | None:
+        cmd = self.command()
+        if not cmd:
+            return None
+        payload = json.dumps({"event": event, "record": record})  # ASCII-only JSON: safe in any console encoding
+        thread = threading.Thread(target=self.run, args=(cmd, event, payload), name="hook", daemon=True)
+        thread.start()
+        return thread
+
+    def run(self, cmd: str, event: str, payload: str) -> None:
+        env = {k: v for k, v in os.environ.items() if not _secret(k)}
+        t0, status, detail = time.perf_counter(), "ok", ""
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                input=payload,
+                text=True,
+                capture_output=True,
+                errors="replace",
+                timeout=TIMEOUT,
+                env={**env, "ASSISTANT_EVENT": event},
+            )
+            if proc.returncode:
+                status, detail = "error", f"exit code {proc.returncode}: {proc.stderr.strip()[-200:]}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            status, detail = "error", type(exc).__name__
+        if status != "ok":
+            log.warning("hook for %s failed: %s", event, detail)
+        OBSERVER.record(
+            "hook",
+            status=status,
+            duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+            hook_event=event,
+            detail=detail,
+        )
+
+
+def _secret(name: str) -> bool:
+    """Environment variables a hook script never receives: every key and token the assistant uses."""
+    name = name.upper()
+    return name in PLAIN_KEYS or (name.startswith(PREFIX) and name[len(PREFIX) :].lower() in SECRETS)
+'@
+#<<<<< END STEP 4.16 <<<<< copy up to the line above
+You should see:    wrote src/assistant/hooks.py
+
+--- STEP 4.17: src/assistant/retention.py - CHANGED in M5 (replaces the old file), 133 lines. model-call records are kept for history_days
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/retention.py' @'
+"""How long data is kept. Plain-language rules (also in docs/data-rules.md):
+
+1. Trash: anything you delete stays in the trash for `trash_days` (default 30), then it is
+   removed for good, together with its history. A deleted project takes its tasks with it;
+   its notes and events are kept and simply lose the link to the project.
+2. History: old versions are kept for `history_days` (default 365). The newest 10 versions
+   of every record are always kept, however old.
+3. Memories with an expiry date are removed once that date has passed.
+4. Empty conversations (no messages) older than `trash_days` are removed as scraps.
+5. Remembered request keys (safe retries, M3) are forgotten after 1 day.
+6. Finished background jobs (M4) are kept for `trash_days`; dead jobs (failed for good) for
+   `history_days`, so there is time to see why they failed.
+7. Records of model calls (M5: input, output, tokens, cost) are kept for `history_days`.
+Everything else (projects, tasks, notes, events, workflows, conversations with messages)
+is kept until you delete it. preview() shows what the next clean-up would remove.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import db
+from .store import KINDS, Store
+
+KEEP_VERSIONS = 10
+
+
+def _rules(trash_days: int, history_days: int, now: datetime) -> list[tuple[str, str, str, tuple[Any, ...]]]:
+    trash_cutoff = (now - timedelta(days=trash_days)).isoformat()
+    history_cutoff = (now - timedelta(days=history_days)).isoformat()
+    rules = [
+        (f"in the trash for more than {trash_days} days", kind, "deleted_at < ?", (trash_cutoff,)) for kind in KINDS
+    ]
+    rules.append(("expired memory", "memory", "expires_at < ? AND deleted_at IS NULL", (now.isoformat(),)))
+    rules.append(
+        (
+            f"empty conversation older than {trash_days} days",
+            "conversation",
+            "created_at < ? AND deleted_at IS NULL AND id NOT IN (SELECT conversation_id FROM messages)",
+            (trash_cutoff,),
+        )
+    )
+    rules.append(("old history", "history", "changed_at < ?", (history_cutoff,)))
+    return rules
+
+
+_OLD_VERSIONS = (
+    "SELECT id FROM history WHERE changed_at < ? AND id NOT IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+    f"(PARTITION BY kind, record_id ORDER BY version DESC) AS n FROM history) WHERE n <= {KEEP_VERSIONS})"
+)
+
+
+def preview(store: Store, trash_days: int, history_days: int) -> list[dict[str, Any]]:
+    """Everything the next clean-up would remove, with the rule that removes it."""
+    found = []
+    for reason, kind, where, args in _rules(trash_days, history_days, store.clock()):
+        if kind == "history":
+            n = len(store.conn.execute(_OLD_VERSIONS, args).fetchall())
+            if n:
+                found.append({"reason": reason, "kind": "history", "id": f"{n} old versions"})
+            continue
+        for row in store.conn.execute(f"SELECT id FROM {KINDS[kind].table} WHERE {where}", args):
+            found.append({"reason": reason, "kind": kind, "id": row["id"]})
+    keys = store.conn.execute(
+        "SELECT COUNT(*) FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)
+    ).fetchone()[0]
+    if keys:
+        found.append({"reason": "request key older than 1 day", "kind": "request key", "id": f"{keys} keys"})
+    for n, reason in _old_jobs(store, trash_days, history_days, delete=False):
+        found.append({"reason": reason, "kind": "job" if "job" in reason else "model call", "id": f"{n} records"})
+    return found
+
+
+def _old_jobs(store: Store, trash_days: int, history_days: int, delete: bool) -> list[tuple[int, str]]:
+    rules = [
+        ("jobs", "status IN ('done', 'cancelled', 'dropped') AND finished_at < ?", trash_days, "finished job"),
+        ("jobs", "status = 'dead' AND finished_at < ?", history_days, "dead job"),
+        ("llm_calls", "created_at < ?", history_days, "model-call record"),
+    ]
+    out = []
+    for table, where, days, label in rules:
+        cutoff = (store.clock() - timedelta(days=days)).isoformat()
+        sql = f"{'DELETE' if delete else 'SELECT COUNT(*)'} FROM {table} WHERE {where}"
+        cur = store.conn.execute(sql, (cutoff,))
+        n = cur.rowcount if delete else cur.fetchone()[0]
+        if n:
+            out.append((n, f"{label} older than {days} days"))
+    return out
+
+
+def _key_cutoff(store: Store) -> str:
+    return (store.clock() - timedelta(days=1)).isoformat()
+
+
+def purge(store: Store, trash_days: int, history_days: int) -> dict[str, int]:
+    """Apply the rules in one transaction (all or nothing). Returns how many items went, per kind."""
+    removed: dict[str, int] = {}
+    with store._lock, db.transaction(store.conn):
+        for _, kind, where, args in _rules(trash_days, history_days, store.clock()):
+            if kind == "history":
+                ids = [r[0] for r in store.conn.execute(_OLD_VERSIONS, args)]
+                store.conn.executemany("DELETE FROM history WHERE id = ?", [(i,) for i in ids])
+                if ids:
+                    removed["history"] = len(ids)
+                continue
+            table = KINDS[kind].table
+            ids = [r[0] for r in store.conn.execute(f"SELECT id FROM {table} WHERE {where}", args)]
+            for record_id in ids:
+                if kind == "conversation":
+                    for (msg,) in store.conn.execute("SELECT id FROM messages WHERE conversation_id = ?", (record_id,)):
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'message' AND record_id = ?", (msg,))
+                if kind == "project":  # tasks go with their project (ON DELETE CASCADE): forget them too
+                    tasks = [
+                        r[0] for r in store.conn.execute("SELECT id FROM tasks WHERE project_id = ?", (record_id,))
+                    ]
+                    if tasks:
+                        removed["task"] = removed.get("task", 0) + len(tasks)
+                    for task in tasks:
+                        store.conn.execute("DELETE FROM history WHERE kind = 'task' AND record_id = ?", (task,))
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'task' AND record_id = ?", (task,))
+                store.conn.execute(f"DELETE FROM {table} WHERE id = ?", (record_id,))
+                store.conn.execute("DELETE FROM history WHERE kind = ? AND record_id = ?", (kind, record_id))
+                store.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+            if ids:
+                removed[kind] = removed.get(kind, 0) + len(ids)
+        keys = store.conn.execute("DELETE FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)).rowcount
+        if keys:
+            removed["request key"] = keys
+        for n, reason in _old_jobs(store, trash_days, history_days, delete=True):
+            key = "model call" if reason.startswith("model-call") else "job"
+            removed[key] = removed.get(key, 0) + n
+    return removed
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote src/assistant/retention.py
+
+--- STEP 4.18: tests/llm_fakes.py - NEW, 90 lines. scripted stand-in models for the tests (no live model, no internet)
+#>>>>> BEGIN STEP 4.18 >>>>> copy from the line below
+Write-ProjectFile 'tests/llm_fakes.py' @'
+"""Scripted stand-ins for real models, so the M5 tests never call a live model or the internet."""
+
+from typing import Any
+
+import httpx2
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import ConfigDict
+
+from assistant.gateway import Provider
+
+
+class Scripted(BaseChatModel):
+    """Answers with the next item of its script: an AIMessage, or an exception it raises."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    name_: str = "fake"
+    script: list[Any] = []
+    seen: list[Any] = []  # the messages of every call, newest last
+    bound: list[Any] = []  # the tools it was given
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "Scripted":
+        self.bound.append(tools)
+        return self
+
+    def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+        self.seen.append(list(messages))
+        if not self.script:
+            raise AssertionError(f"{self.name_} was called more often than scripted")
+        item = self.script.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        return ChatResult(generations=[ChatGeneration(message=item)])
+
+
+def reply(
+    text: str = "", tool_calls: list[dict[str, Any]] | None = None, tokens: tuple[int, int] = (100, 20)
+) -> AIMessage:
+    calls = [{"name": n, "args": a, "id": f"call{i}", "type": "tool_call"} for i, (n, a) in enumerate(tool_calls or [])]
+    usage = {"input_tokens": tokens[0], "output_tokens": tokens[1], "total_tokens": sum(tokens)}
+    return AIMessage(content=text, tool_calls=calls, usage_metadata=usage)
+
+
+def http_error(status: int, message: str, headers: dict[str, str] | None = None) -> Exception:
+    """The same exception classes the Anthropic SDK raises for an HTTP status."""
+    import anthropic
+
+    cls = {
+        400: anthropic.BadRequestError,
+        401: anthropic.AuthenticationError,
+        404: anthropic.NotFoundError,
+        429: anthropic.RateLimitError,
+        500: anthropic.InternalServerError,
+        529: anthropic.OverloadedError,
+    }[status]
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(status, headers=headers or {}, request=request)
+    return cls(message, response=response, body=None)
+
+
+def timeout_error() -> Exception:
+    import anthropic
+
+    return anthropic.APITimeoutError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+
+
+class Fakes:
+    """A fake provider: one Scripted model per model name, and a fake "does the model exist" check."""
+
+    def __init__(self, exists: bool | None = True) -> None:
+        self.models: dict[str, Scripted] = {}
+        self.exists_answer = exists
+        self.made_with: list[tuple[str, str]] = []
+
+    def model(self, name: str) -> Scripted:
+        return self.models.setdefault(name, Scripted(name_=name, script=[], seen=[], bound=[]))
+
+    def provider(
+        self, name: str = "anthropic", keys: tuple[str, ...] = ("anthropic_api_key", "llm_api_key")
+    ) -> Provider:
+        def make(model: str, key: str, settings: Any) -> BaseChatModel:
+            self.made_with.append((model, key))
+            return self.model(model)
+
+        return Provider(name, "", keys, make, lambda model, key: self.exists_answer)
+'@
+#<<<<< END STEP 4.18 <<<<< copy up to the line above
+You should see:    wrote tests/llm_fakes.py
+
+--- STEP 4.19: tests/test_assistants.py - NEW, 208 lines. Diego's scenario: memory, tools through services, the report, long history, versions, keys
+#>>>>> BEGIN STEP 4.19 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_assistants.py' @'
+"""Assistants (M5) with scripted models: memory, tools through the services, history, prompt versions, keys."""
+
+from dataclasses import replace
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from llm_fakes import Fakes, reply, timeout_error
+
+from assistant.assistants import Assistants
+from assistant.gateway import ConfirmNeeded, Exhausted, Gateway
+from assistant.services import Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+
+KEY = "sk-ant-api03-SECRET-DO-NOT-SHOW-123456789"
+
+
+class FakeHooks:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event, record):
+        self.events.append(event)
+
+
+def build(tmp_path, box, fakes, hooks=None):
+    store = Store.open(tmp_path)
+    services = Services(store, lambda: box["s"], hooks or FakeHooks())
+    gateway = Gateway(store, lambda: box["s"], providers={"anthropic": fakes.provider()}, sleep=lambda s: None)
+    return Assistants(services, gateway, lambda: box["s"]), store
+
+
+@pytest.fixture
+def env(tmp_path):
+    box = {
+        "s": Settings(
+            data_dir=tmp_path, anthropic_api_key=Secret(KEY), timezone="Asia/Kolkata", llm_retry_wait_seconds=0
+        )
+    }
+    fakes, hooks = Fakes(), FakeHooks()
+    a, store = build(tmp_path, box, fakes, hooks)
+    yield a, fakes, box, hooks
+    store.close()
+
+
+def says(fakes, *items, model="claude-haiku-5-5"):
+    fakes.model(model).script = list(items)
+
+
+def last_call(fakes, model="claude-haiku-5-5"):
+    return fakes.model(model).seen[-1]
+
+
+def test_general_chat_is_stored_and_continues_after_a_restart(env, tmp_path):
+    a, fakes, box, _ = env
+    says(fakes, reply("Good morning Diego!"))
+    first = a.chat("general", "Good morning, I'm Diego")
+    assert first["reply"] == "Good morning Diego!" and first["models"] == ["claude-haiku-5-5"] and first["cost_usd"] > 0
+    again, store = build(tmp_path, box, fakes)  # the app restarted: new objects, same database
+    says(fakes, reply("You said you are Diego."))
+    again.chat("general", "What did I say my name was?", first["conversation_id"])
+    sent = last_call(fakes)
+    assert [type(m) for m in sent] == [SystemMessage, HumanMessage, AIMessage, HumanMessage]
+    assert sent[1].content == "Good morning, I'm Diego"
+    lines = again.transcript(first["conversation_id"])  # readable with no model and no connection
+    assert [(m["role"], m.get("assistant")) for m in lines] == [("user", None), ("assistant", "general")] * 2
+    store.close()
+
+
+def test_personal_assistant_remembers_a_rule_and_every_assistant_keeps_it(env):
+    a, fakes, _, _ = env
+    says(fakes, reply(tool_calls=[("remember", {"fact": "Never schedule anything on Fridays"})]), reply("Noted."))
+    a.chat("personal", "Please remember to never schedule anything on Fridays")
+    (saved,) = a.services.list("memory")
+    assert saved["content"] == "Never schedule anything on Fridays" and saved["version"] == 1  # saved via services
+    says(fakes, reply("Which day instead?"))
+    a.chat("calendar", "Book a review on Friday")  # a different assistant, a new conversation
+    assert "- Never schedule anything on Fridays" in last_call(fakes)[0].content
+    says(
+        fakes, reply(tool_calls=[("remember", {"fact": "never schedule anything on fridays"})]), reply("Already saved.")
+    )
+    a.chat("personal", "remember: never on Fridays")
+    assert len(a.services.list("memory")) == 1  # not saved twice
+
+
+def test_calendar_assistant_moves_a_meeting_through_the_services(env):
+    a, fakes, _, hooks = env
+    e = a.services.create(
+        "event",
+        {"title": "Project sync", "start_at": "2026-12-18T10:00:00+05:30", "end_at": "2026-12-18T10:30:00+05:30"},
+    )
+    says(
+        fakes,
+        reply(tool_calls=[("find_events", {"text": "project sync"})]),
+        reply(tool_calls=[("move_event", {"event_id": e["id"], "new_start": "2026-12-18T15:00"})]),
+        reply("Moved Project sync to Friday 15:00."),
+    )
+    r = a.chat("calendar", "Move my project sync to 3pm")
+    moved = a.services.get("event", e["id"])
+    assert moved["start_at"] == "2026-12-18T09:30:00+00:00" and moved["end_at"] == "2026-12-18T10:00:00+00:00"
+    assert moved["version"] == 2 and a.services.history("event", e["id"])[-1]["op"] == "update"
+    assert "event.updated" in hooks.events and r["tools_used"] == ["find_events", "move_event"]
+
+
+def test_three_things_called_the_report_are_all_shown_so_the_assistant_can_ask(env):
+    a, fakes, _, _ = env
+    for title in ("Q4 report draft", "Report for Alpha", "Expense report"):
+        a.services.create("task", {"title": title})
+    says(
+        fakes,
+        reply(tool_calls=[("find_tasks", {"text": "report"})]),
+        reply("I found three: Q4 report draft, Report for Alpha, Expense report. Which one?"),
+    )
+    r = a.chat("tasks", "Mark the report as done")
+    found = [m for m in last_call(fakes) if isinstance(m, ToolMessage)][0].content
+    assert all(t in found for t in ("Q4 report draft", "Report for Alpha", "Expense report"))
+    assert r["reply"].endswith("Which one?")
+    assert {t["status"] for t in a.services.list("task")} == {"open"}  # nothing was guessed and changed
+
+
+def test_task_assistant_changes_tasks_through_the_services(env):
+    a, fakes, _, hooks = env
+    t = a.services.create("task", {"title": "Send the invoice"})
+    says(fakes, reply(tool_calls=[("update_task", {"task_id": t["id"], "status": "done"})]), reply("Done."))
+    a.chat("tasks", "I sent the invoice")
+    assert a.services.get("task", t["id"])["status"] == "done" and "task.updated" in hooks.events
+
+
+def test_a_shortened_history_keeps_what_must_not_be_lost(env):
+    a, fakes, box, _ = env
+    box["s"] = replace(box["s"], llm_history_tokens=300)
+    conv = a.services.create("conversation", {"title": "week planning"})["id"]
+    a.services.add_message(conv, "user", "From now on I prefer short answers")
+    for i in range(40):
+        a.services.add_message(conv, "user" if i % 2 else "assistant", f"filler message number {i} " * 5)
+    says(fakes, reply("Short answer."))
+    r = a.chat("general", "And what about Monday?", conv)
+    sent = last_call(fakes)
+    assert any(m.content == "From now on I prefer short answers" for m in sent)  # kept although old
+    assert r["history_left_out"] > 20 and "earlier messages of this conversation are not shown" in sent[0].content
+    assert isinstance(sent[1], HumanMessage)  # what is sent always starts with the user
+
+
+def test_tool_errors_go_back_to_the_model(env):
+    a, fakes, _, _ = env
+    says(
+        fakes,
+        reply(tool_calls=[("move_event", {"event_id": "nope", "new_start": "2026-12-18T15:00"})]),
+        reply("I could not find that meeting."),
+    )
+    r = a.chat("calendar", "Move the meeting")
+    tool_msg = [m for m in last_call(fakes) if isinstance(m, ToolMessage)][0]
+    assert tool_msg.content.startswith("That did not work") and r["reply"] == "I could not find that meeting."
+
+
+def test_a_turn_stops_after_the_step_limit(env):
+    a, fakes, box, _ = env
+    box["s"] = replace(box["s"], llm_max_steps=2)
+    says(fakes, *[reply(tool_calls=[("list_tasks", {})]) for _ in range(5)])
+    r = a.chat("tasks", "Loop forever")
+    assert r["reply"].startswith("(I stopped after 2 steps")
+
+
+def test_wording_versions_and_ratings_can_be_compared(env):
+    a, fakes, _, _ = env
+    says(fakes, reply("v1 answer"))
+    one = a.chat("general", "hello")
+    new = a.add_prompt("general", "You are a terse assistant. Answer in at most two sentences.", "teammate's rewrite")
+    assert new["version"] == 2 and new["active"]
+    says(fakes, reply("v2 answer"))
+    two = a.chat("general", "hello")
+    assert last_call(fakes)[0].content.startswith("You are a terse assistant.") and two["prompt_version"] == 2
+    a.rate(one["message_id"], "up")
+    a.rate(two["message_id"], "down", "too short to be useful")
+    stats = {p["version"]: p for p in a.prompts("general")}
+    assert (stats[1]["up"], stats[1]["down"], stats[2]["up"], stats[2]["down"]) == (1, 0, 0, 1)
+    assert stats[2]["average_cost"] > 0 and stats[1]["replies"] == 1
+    assert a.configure("general", {"prompt_version": 1})["prompt_version"] == 1  # go back to the old wording
+
+
+def test_assistant_style_and_own_model_are_checked(env):
+    a, fakes, _, _ = env
+    with pytest.raises(ConfirmNeeded):
+        a.configure("calendar", {"model": "claude-sonnet-5-5"})  # stronger and 20x the price: confirm first
+    cfg = a.configure("calendar", {"model": "claude-sonnet-5-5", "style": "short answers, no lists"}, confirm=True)
+    assert cfg["uses_model"] == "claude-sonnet-5-5" and cfg["model_source"] == "set for this assistant"
+    says(fakes, reply("ok"), model="claude-sonnet-5-5")
+    assert a.chat("calendar", "hi")["models"] == ["claude-sonnet-5-5"]
+    assert "Style the user asked for: short answers, no lists" in last_call(fakes, "claude-sonnet-5-5")[0].content
+    assert a.configure("calendar", {"model": None})["uses_model"] == "claude-haiku-5-5"  # back to the default
+
+
+def test_pasted_keys_are_masked_before_storing_or_sending(env):
+    a, fakes, _, _ = env
+    says(fakes, reply(f"Your key {KEY} looks fine"))
+    r = a.chat("general", f"is this key ok? {KEY}")
+    assert KEY not in r["reply"] and KEY not in last_call(fakes)[-1].content
+    assert all(KEY not in m["content"] for m in a.transcript(r["conversation_id"]))
+
+
+def test_when_everything_fails_the_question_is_kept_and_the_error_is_clear(env):
+    a, fakes, box, _ = env
+    box["s"] = replace(box["s"], llm_retries=0, llm_fallbacks=())
+    says(fakes, timeout_error())
+    with pytest.raises(Exhausted, match="claude-haiku-5-5: timeout"):
+        a.chat("general", "hello?")
+    (conv,) = a.conversations()
+    assert [m["role"] for m in a.transcript(conv["id"])] == ["user"]  # the question is not lost
+'@
+#<<<<< END STEP 4.19 <<<<< copy up to the line above
+You should see:    wrote tests/test_assistants.py
+
+--- STEP 5: prove the 20 files written by M5 are exactly right (your other files are not compared; Step 6 tests that everything works together)
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    'README.md' = '1918fc58307b675719bc45e082662f53eb01a15380f9af6d7dd9276d961e0400'
+    'docs/M5-plan.md' = 'a34b2cc7207e8fca1937d3a2e4d9173eb3cef1c1ce0e0bd78f610d9ca1aacb41'
+    'docs/gap-log.md' = '57f733c91a5e997690f2adc70b0973655d0419369af901d7343f5b3ce0aab001'
+    'docs/llm-rules.md' = '3bb65880494571a60c1e83d2b877ebbbda60ed31afd2abba01c4feff1f189771'
+    'requirements.txt' = '7d74512ee89c40632cf4490150644576fdc60f13b9235d7c6403185885af517e'
+    'src/assistant/api.py' = 'd0a7a275d28cf3bc7f370b0856ede8f32f021d4ff606e7e048fa2b7698a5c78d'
+    'src/assistant/api_llm.py' = '759e4eb3ced896621581104dd281bd37757d667e316c7869ef65b10aa7072326'
+    'src/assistant/app.py' = 'f1229dec7eab7a8941f89236649bc099a0cce4a363fc1499f3524d6afea8efa2'
+    'src/assistant/assistants.py' = '27bd81614262df3c48cc96ae9828def8a69dbf9b41f596d00db3dff2263da22b'
+    'src/assistant/db.py' = '37c53a12920828dc6812358f62b58d36950ac9530c655d9e4abc91e5986ef22a'
+    'src/assistant/gateway.py' = 'c42c030322402fe45394ac3da23239495a5f9f6c8158d8e0c7a79b70270ce205'
+    'src/assistant/hooks.py' = '59b57483b60e9c493d00fa7e0cc2c52c6efaad469be2c3ddca34c0b8118c04a0'
+    'src/assistant/jobs.py' = '7938a53eb20cf86ca23e47659e846673f53f17688243978cb67224b9d3d32ea7'
+    'src/assistant/retention.py' = '20b800d1711de1826011a0aed19b336e50c8a801b349244a02d39afd1cfb19a1'
+    'src/assistant/services.py' = 'b7737f95161aba91afa4e88447771b7fed29a5b23c00e937cedd2999bf4d9187'
+    'src/assistant/settings.py' = '054278ad4d43834c0b17d542c3a3311e86efdddd223f91ef7f3b04d2431f6ac7'
+    'tests/llm_fakes.py' = 'a7259746b5b5e0f3faf1df7701656a386b7cb4fd80c8a3b0c6c6d1966096d041'
+    'tests/test_api_llm.py' = 'e975d5a427746d4aa1d5f834c87c5d8439773926f8d92e1384dc6a07bea53cb5'
+    'tests/test_assistants.py' = '83815fceff81954fc0028c3630229937f2376822e6a94976b35ebddaa39c7961'
+    'tests/test_gateway.py' = 'a384b3a12cab95bef43ded88d52c0a56d255c1c17c1dcff9f48d6428a531d91d'
+}
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 20 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M5 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 161 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M5: LLM gateway and first assistants - one gateway for every model call (LangChain + LangGraph), model catalog with prices, checked default model, retries and fallbacks, usage and cost records, four assistants"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M4 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M5-backup-<date> (Step 2).
+
+END OF FILE

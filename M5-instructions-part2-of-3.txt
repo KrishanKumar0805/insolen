@@ -1,0 +1,1986 @@
+==============================================================================
+M5-instructions-part2-of-3.txt
+M5 - LLM gateway and first assistants - one gateway for every model call (LangChain + LangGraph), model catalog with prices, checked default model, retries and fallbacks, usage and cost records, four assistants  |  PART 2 OF 3
+==============================================================================
+Upgrades the project from M4 to M5. This part contains: Steps 0-9, 6 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M5-instructions-part2-of-3.txt.
+  2. In VS Code open the repository (on your milestone-5 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M5-instructions-part2-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.04: src/assistant/app.py - CHANGED in M5 (replaces the old file), 279 lines. starts the assistants with the service; llm models / usage / default commands; masks every key
+#>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import db, logs, retention
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import SECRETS, Settings, SettingsError, SettingsManager
+from .store import KINDS, Store
+
+log = logging.getLogger("assistant")
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Refuses a port that another program already uses (Windows would otherwise share it silently)."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_socket(host: str, port: int) -> socket.socket:
+    """Listen on host:port, refusing a port another program uses (Windows would otherwise share it)."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    sock.listen(128)
+    return sock
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    for name in SECRETS:  # masked wherever they could appear: logs, observability, stored model calls
+        add_secret(getattr(settings, name).value)
+
+
+def _open_store(s: Settings) -> Store:
+    """Open the database (created or upgraded automatically, with a backup first)."""
+    return Store.open(s.data_dir)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        store = _open_store(s)
+        with OBSERVER.step("retention.purge"):
+            removed = retention.purge(store, manager.settings.trash_days, manager.settings.history_days)
+        log.info(
+            "database ready (version %s); clean-up removed: %s", db.current_version(store.conn), removed or "nothing"
+        )
+        try:
+            sock = bind_socket(s.host, s.port)
+        except OSError as exc:
+            log.error(
+                "port %s is already in use by another program (%s). Stop that program or use --set port=9000",
+                s.port,
+                exc,
+            )
+            store.close()
+            return 2
+        import uvicorn  # imported here so the quick commands (config, db, search) start fast
+
+        from .api import create_app
+        from .feed import Feed
+        from .hooks import Hooks
+        from .jobs import JobSystem
+        from .services import Services
+        from .uploads import Uploads
+
+        hooks = Hooks(lambda: manager.settings.hook_command)
+        services = Services(store, lambda: manager.settings, hooks)
+        jobs = JobSystem(s.data_dir, lambda: manager.settings, hooks, Feed())  # background work (M4)
+        uploads = Uploads(jobs)
+        from .assistants import attach
+
+        attach(jobs)  # M5: assistant turns run as background jobs through the LLM gateway
+        expired = uploads.forget_unfinished()
+        manager.subscribe(lambda new: jobs.replan())  # "local" schedules follow a changed timezone
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(services, lambda: manager.settings, jobs), log_config=None, access_log=False)
+        )
+        jobs.start()
+        log.info("background jobs: up to %s at once; unfinished uploads forgotten: %s", s.max_background_jobs, expired)
+        manager.watch()
+        if not s.api_token.value:
+            log.warning("no API token is set: /v1 answers 503 until you put ASSISTANT_API_TOKEN=... in .env")
+        log.info("listening on http://127.0.0.1:%s (docs: /docs, Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.run(sockets=[sock])
+        except KeyboardInterrupt:  # uvicorn has already shut down cleanly; Ctrl+C is the normal way to stop
+            log.info("stopped")
+        finally:
+            jobs.stop()
+            manager.stop()
+            sock.close()
+            jobs.store.close()
+            store.close()
+    return 0
+
+
+def _db_command(words: list[str], s: Settings) -> int:
+    """db status | db migrate [VERSION] | db retention | db purge | search WORDS..."""
+    OBSERVER.configure(s.data_dir)
+    with OBSERVER.run("search" if words[0] == "search" else " ".join(words[:2])):  # never the search text
+        if words[:2] == ["db", "status"]:
+            conn = db.connect(s.data_dir / "assistant.db")
+            print(
+                f"database : {s.data_dir / 'assistant.db'}\nversion  : {db.current_version(conn)} (latest {db.LATEST})"
+            )
+            if db.current_version(conn) >= 1:
+                for kind, spec in KINDS.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {spec.table} WHERE deleted_at IS NULL").fetchone()[0]
+                    print(f"{kind:13}: {count}")
+            conn.close()
+        elif words[:2] == ["db", "migrate"] and len(words) <= 3:
+            conn = db.connect(s.data_dir / "assistant.db")
+            target = int(words[2]) if len(words) == 3 else db.LATEST
+            steps = db.migrate(conn, target, backup_dir=s.data_dir / "backups")
+            print("\n".join(steps) or f"already at version {target}")
+            conn.close()
+        elif words in (["db", "retention"], ["db", "purge"]):
+            store = _open_store(s)
+            if words[1] == "retention":
+                items = retention.preview(store, s.trash_days, s.history_days)
+                for item in items:
+                    print(f"{item['kind']:13} {item['id']}  - {item['reason']}")
+                print(f"{len(items)} item(s) would be removed by the next clean-up")
+            else:
+                print(f"removed: {retention.purge(store, s.trash_days, s.history_days) or 'nothing'}")
+            store.close()
+        elif words[0] == "search" and len(words) > 1:
+            store = _open_store(s)
+            for hit in store.search(" ".join(words[1:])):
+                print(f"{hit['kind']:8} {hit['record_id']}  {hit['title']}  {hit['snippet']}")
+            store.close()
+        else:
+            return -1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="*",
+        help="serve (default) | config check | config show | runs list | db status | db migrate [VERSION] | "
+        "db retention | db purge | search WORDS | llm models | llm usage [model|assistant|day|prompt] | "
+        "llm default [MODEL [yes]]",
+    )
+    args = parser.parse_args(argv)
+    words = args.command or ["serve"]
+    command = " ".join(words)
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:10} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    elif words[0] == "llm":
+        return _llm_command(words, s, parser)
+    elif words[0] in ("db", "search"):
+        try:
+            if _db_command(words, s) == 0:
+                return 0
+        except (db.DatabaseError, ValueError) as exc:
+            print(f"Database problem: {exc}", file=sys.stderr)
+            return 2
+        parser.error(f"unknown command {command!r}")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+
+
+def _llm_command(words: list[str], s: Settings, parser: argparse.ArgumentParser) -> int:
+    """LLM gateway from the command line: models and prices, total cost, the default model (checked)."""
+    from .gateway import Gateway
+    from .services import ServiceError
+
+    store = Store.open(s.data_dir)
+    gateway = Gateway(store, lambda: s)
+    try:
+        if words[1:] == ["models"]:
+            for m in gateway.models():
+                mark = "default" if m["default"] else ("" if m["enabled"] else "disabled")
+                print(
+                    f"{m['id']:22} {m['provider']:10} tier {m['tier']}  ${m['input_price']:g} in / "
+                    f"${m['output_price']:g} out per million tokens  {mark}"
+                )
+        elif words[1:2] == ["usage"] and len(words) <= 3:
+            u = gateway.usage(by=words[2] if len(words) == 3 else "model")
+            print(
+                f"total cost: ${u['total_cost_usd']:.6f} for {u['requests']} requests ({u['calls']} model calls, "
+                f"{u['failed']} failed, {u['skipped']} skipped)"
+            )
+            for g in u["groups"]:
+                print(
+                    f"  {g['name']:28} ${g['cost']:.6f}  {g['calls']} calls  {g['input_tokens']} in / "
+                    f"{g['output_tokens']} out tokens"
+                )
+        elif words[1:2] == ["default"] and len(words) <= 4:
+            if len(words) == 2:
+                print(f"default model: {gateway.default()}  (fallbacks: {', '.join(s.llm_fallbacks) or 'none'})")
+            else:
+                r = gateway.set_default(words[2], confirm=words[3:] == ["yes"])
+                print(f"default model is now {r['default']} (was {r['previous']})")
+                for w in r["warnings"]:
+                    print(f"  warning: {w}")
+        else:
+            parser.error(f"unknown command {' '.join(words)!r}")
+    except ServiceError as exc:
+        print(f"Not done: {exc}", file=sys.stderr)
+        if exc.code == "confirm_needed":
+            print(f"To change it anyway: python src\\main.py llm default {words[2]} yes", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    return 0
+'@
+#<<<<< END STEP 4.04 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.05: src/assistant/assistants.py - NEW, 552 lines. the four assistants (LangGraph), their tools, memory, history, prompt versions
+#>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/assistants.py' @'
+"""The first assistants (M5): general chatbot, personalised assistant, calendar assistant, task assistant.
+
+Each is a small LangGraph loop (model -> tools -> model ...) whose model is the gateway, so every model call
+is checked, retried, falls back, and is recorded with its cost. Tools change data ONLY through the M3
+services (versions, clashes, hooks, history all apply). A turn runs as an M4 job: the work limiter, the
+progress feed and cancel all apply, and an interrupted turn is never re-run on its own.
+
+Memory: conversations and messages are stored in SQLite (M2), so a conversation continues after a restart
+and can be read with no connection. Each turn sends the newest messages that fit llm_history_tokens; user
+messages that state a lasting wish ("remember", "never", "always", "I prefer" ...) are kept even when old,
+and saved preferences (memories) are always sent, so a shortened history does not lose them.
+Wording: each assistant's instructions are versioned (prompts); every reply records the version, so
+ratings and cost per version can be compared.
+"""
+
+import json
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages.utils import count_tokens_approximately
+from langchain_core.tools import BaseTool, tool
+from langgraph.errors import GraphRecursionError
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
+
+from . import db
+from .gateway import ConfirmNeeded, Gateway, GatewayChatModel, ModelUnavailable, text_of
+from .observe import OBSERVER
+from .redact import redact
+from .services import Invalid, NotFound, ServiceError, Services
+from .settings import Settings
+
+PIN = re.compile(r"(?i)\b(remember|never|always|from now on|i prefer|i'd prefer|don't ever|do not ever|my rule)\b")
+MAX_PINNED, MAX_MESSAGE = 10, 20_000
+COMMON = (
+    "If a request could mean more than one item (for example two things called 'the report'), list the matches "
+    "briefly and ask which one; never guess. If the user changes their mind, follow the latest instruction. "
+    "Never invent data: use the tools to look things up. Keep to the user's saved preferences and say so when a "
+    "request goes against one."
+)
+PROMPTS = {  # version 1 of each assistant's wording; new versions are added with POST /v1/assistants/<name>/prompts
+    "general": "You are a helpful assistant running on the user's own computer. Answer clearly and accurately; "
+    "say when you are not sure.",
+    "personal": "You are the user's personal assistant. Use what you know about them (their saved preferences below). "
+    "When they state a lasting preference or commitment ('remember...', 'never...', 'always...', 'I prefer...'), "
+    "save it with the remember tool, once. Do not save passing remarks. Use forget when they withdraw one.",
+    "calendar": "You manage the user's calendar with the tools. Look an event up before changing it. To move a "
+    "meeting keep its length unless told otherwise. Mention clashes the tools report. After a change, confirm in "
+    "one sentence what changed, with the day and local time.",
+    "tasks": "You manage the user's tasks with the tools. Look a task up before changing it. Due dates are local "
+    "times. After a change, confirm in one sentence what changed.",
+}
+DESCRIPTIONS = {
+    "general": "general chatbot: answers questions and chats",
+    "personal": "personalised assistant: knows your saved preferences and remembers new ones",
+    "calendar": "calendar assistant: looks at and changes your calendar",
+    "tasks": "task assistant: looks at and changes your tasks",
+}
+TOOLS = {
+    "general": (),
+    "personal": ("remember", "forget", "list_memories"),
+    "calendar": ("agenda", "find_events", "create_event", "move_event", "cancel_event", "remember"),
+    "tasks": ("list_tasks", "find_tasks", "create_task", "update_task", "remember"),
+}
+
+
+@dataclass
+class Turn:
+    """What a turn needs to stop early: the M4 job context (cancel) or nothing."""
+
+    check: Callable[[], None] = lambda: None
+
+
+def _out(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+class Assistants:
+    def __init__(self, services: Services, gateway: Gateway, settings: Callable[[], Settings]) -> None:
+        self.services, self.gateway, self.settings, self.store = services, gateway, settings, services.store
+
+    def _rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self.store._lock:
+            return [dict(r) for r in self.store.conn.execute(sql, args).fetchall()]
+
+    def _write(self, sql: str, args: tuple[Any, ...] = ()) -> None:
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(sql, args)
+
+    # ------------------------------------------------------------------ assistants, prompts, styles
+    def _name(self, name: str) -> str:
+        if name not in PROMPTS:
+            raise NotFound(f"no assistant called {name!r}; there are: {', '.join(PROMPTS)}")
+        return name
+
+    def config(self, name: str) -> dict[str, Any]:
+        self._name(name)
+        rows = self._rows("SELECT * FROM assistants WHERE name = ?", (name,))
+        row = rows[0] if rows else {"name": name, "model": None, "style": "", "prompt_version": None}
+        versions = self._rows("SELECT MAX(version) AS v FROM prompts WHERE assistant = ?", (name,))[0]["v"]
+        if versions is None:  # version 1 is written the first time it is needed
+            self._write("INSERT INTO prompts VALUES (?, 1, ?, 'built in', ?)", (name, PROMPTS[name], _now()))
+            versions = 1
+        version = row["prompt_version"] or versions
+        default = self.gateway.default()
+        return {
+            "name": name,
+            "description": DESCRIPTIONS[name],
+            "tools": list(TOOLS[name]),
+            "model": row["model"],
+            "uses_model": row["model"] or default,
+            "model_source": "set for this assistant" if row["model"] else "the default model",
+            "style": row["style"],
+            "prompt_version": version,
+            "latest_prompt_version": versions,
+        }
+
+    def every(self) -> list[dict[str, Any]]:
+        return [self.config(n) for n in PROMPTS]
+
+    def configure(self, name: str, changes: dict[str, Any], confirm: bool = False) -> dict[str, Any]:
+        current = self.config(name)
+        if "model" in changes and changes["model"]:
+            checked = self.gateway.check(changes["model"], against=current["uses_model"])
+            if not checked["ok"]:
+                raise ModelUnavailable("not changed: " + "; ".join(checked["problems"]), checked)
+            if checked["warnings"] and not confirm:
+                raise ConfirmNeeded(
+                    "not changed yet: "
+                    + "; ".join(checked["warnings"])
+                    + ". Send it again with confirm: true to change it anyway.",
+                    checked,
+                )
+        if "prompt_version" in changes and changes["prompt_version"] is not None:
+            if not 1 <= changes["prompt_version"] <= current["latest_prompt_version"]:
+                raise Invalid(f"prompt_version must be 1 to {current['latest_prompt_version']}")
+        if "style" in changes and len(changes["style"] or "") > 500:
+            raise Invalid("style must be at most 500 characters, e.g. 'short answers, no lists'")
+        saved = self._rows("SELECT prompt_version FROM assistants WHERE name = ?", (name,))
+        row = {
+            "model": current["model"],
+            "style": current["style"],
+            "prompt_version": saved[0]["prompt_version"] if saved else None,
+        }
+        row.update({k: v for k, v in changes.items() if k in row})
+        self._write(
+            "INSERT OR REPLACE INTO assistants VALUES (?, ?, ?, ?, ?)",
+            (name, row["model"] or None, row["style"] or "", row["prompt_version"], _now()),
+        )
+        return self.config(name)
+
+    def add_prompt(self, name: str, text: str, note: str = "") -> dict[str, Any]:
+        latest = self.config(name)["latest_prompt_version"]
+        if not 20 <= len(text.strip()) <= 8000:
+            raise Invalid("the wording must be 20 to 8000 characters")
+        self._write("INSERT INTO prompts VALUES (?, ?, ?, ?, ?)", (name, latest + 1, text.strip(), note, _now()))
+        self._write("INSERT OR IGNORE INTO assistants (name, style, updated_at) VALUES (?, '', ?)", (name, _now()))
+        self._write(
+            "UPDATE assistants SET prompt_version = ?, updated_at = ? WHERE name = ?", (latest + 1, _now(), name)
+        )
+        return self.prompts(name)[-1]
+
+    def prompts(self, name: str) -> list[dict[str, Any]]:
+        """Every version with how it did: replies, thumbs up/down, average cost - to compare wordings."""
+        active = self.config(name)["prompt_version"]
+        rows = self._rows(
+            "SELECT p.version, p.text, p.note, p.created_at, COUNT(r.message_id) AS replies, "
+            "SUM(f.rating = 'up') AS up, SUM(f.rating = 'down') AS down, ROUND(AVG(r.cost), 6) AS average_cost "
+            "FROM prompts p LEFT JOIN replies r ON r.assistant = p.assistant AND r.prompt_version = p.version "
+            "LEFT JOIN feedback f ON f.message_id = r.message_id WHERE p.assistant = ? GROUP BY p.version "
+            "ORDER BY p.version",
+            (name,),
+        )
+        return [{**r, "up": r["up"] or 0, "down": r["down"] or 0, "active": r["version"] == active} for r in rows]
+
+    def rate(self, message_id: str, rating: str, reason: str = "") -> dict[str, Any]:
+        if rating not in ("up", "down"):
+            raise Invalid("rating must be up or down")
+        if not self._rows("SELECT 1 FROM replies WHERE message_id = ?", (message_id,)):
+            raise NotFound(f"no assistant reply {message_id}")
+        self._write("INSERT OR REPLACE INTO feedback VALUES (?, ?, ?, ?)", (message_id, rating, reason[:1000], _now()))
+        return {"message_id": message_id, "rating": rating, "reason": reason[:1000]}
+
+    # ------------------------------------------------------------------ conversations (readable offline)
+    def conversations(self) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT c.id, c.title, c.created_at, c.updated_at, COUNT(m.id) AS messages, MAX(m.created_at) AS last "
+            "FROM conversations c LEFT JOIN messages m ON m.conversation_id = c.id WHERE c.deleted_at IS NULL "
+            "GROUP BY c.id ORDER BY COALESCE(MAX(m.created_at), c.created_at) DESC"
+        )
+        return rows
+
+    def transcript(self, conversation_id: str) -> list[dict[str, Any]]:
+        meta = {
+            r["message_id"]: r
+            for r in self._rows(
+                "SELECT r.*, f.rating FROM replies r LEFT JOIN feedback f ON f.message_id = r.message_id "
+                "WHERE r.conversation_id = ?",
+                (conversation_id,),
+            )
+        }
+        out = []
+        for m in self.services.messages(conversation_id):
+            r = meta.get(m["id"])
+            extra = {k: r[k] for k in ("assistant", "prompt_version", "cost", "rating", "turn_id")} if r else {}
+            if r:
+                extra["models"] = json.loads(r["models"])
+            out.append({**m, **extra})
+        return out
+
+    def _memories(self) -> list[dict[str, Any]]:
+        now = _now()
+        return [m for m in self.services.list("memory") if not m.get("expires_at") or m["expires_at"] > now]
+
+    def _history(self, conversation_id: str, budget: int) -> tuple[list[BaseMessage], int]:
+        """Newest messages that fit the budget, plus older user messages that state a lasting wish."""
+        msgs = [m for m in self.services.messages(conversation_id) if m["role"] in ("user", "assistant")]
+        as_lc = [HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"]) for m in msgs]
+        keep: list[int] = []
+        used = 0
+        for i in range(len(as_lc) - 1, -1, -1):
+            size = count_tokens_approximately([as_lc[i]])
+            if used + size > budget and keep:
+                break
+            keep.append(i)
+            used += size
+        start = min(keep) if keep else len(as_lc)
+        pinned = [i for i in range(start) if msgs[i]["role"] == "user" and PIN.search(msgs[i]["content"])][-MAX_PINNED:]
+        chosen = sorted(set(pinned) | set(keep))
+        while chosen and msgs[chosen[0]]["role"] != "user":  # a conversation sent to a model starts with the user
+            chosen.pop(0)
+        return [as_lc[i] for i in chosen], len(msgs) - len(chosen)
+
+    # ------------------------------------------------------------------ tools (through the services only)
+    def _tools(self, names: tuple[str, ...], tz: ZoneInfo) -> list[BaseTool]:
+        sv = self.services
+
+        def when(text: str) -> str:
+            value = datetime.fromisoformat(text)
+            return (value if value.tzinfo else value.replace(tzinfo=tz)).isoformat()
+
+        def local(iso: str | None) -> str | None:
+            return datetime.fromisoformat(iso).astimezone(tz).strftime("%a %Y-%m-%d %H:%M") if iso else None
+
+        def ev(e: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": e.get("event_id", e.get("id")),
+                "title": e["title"],
+                "start": local(e["start_at"]),
+                "end": local(e["end_at"]),
+                "repeats": bool(e.get("recurrence")),
+                **({"occurrence": e["occurrence"]} if "occurrence" in e else {}),
+            }
+
+        def tk(t: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": t["id"],
+                "title": t["title"],
+                "status": t["status"],
+                "due": local(t["due_at"]),
+                "notes": t["notes"][:200],
+            }
+
+        @tool
+        def agenda(start: str, end: str) -> str:
+            """Calendar entries between two date-times (ISO 8601, e.g. 2026-12-18T00:00). Times without a zone are
+            the user's local time. Repeating events are listed once per occurrence."""
+            return _out([ev(o) for o in sv.agenda(when(start), when(end))])
+
+        @tool
+        def find_events(text: str) -> str:
+            """Events whose title contains this text (any case), from 30 days ago to 330 days ahead."""
+            now = datetime.now(UTC)
+            seen = sv.agenda(now - timedelta(days=30), now + timedelta(days=330))  # the calendar allows 366 days
+            hits = [o for o in seen if text.casefold() in o["title"].casefold()]
+            return _out([ev(o) for o in hits[:20]] or f"no event title contains {text!r}")
+
+        @tool
+        def create_event(title: str, start: str, end: str, location: str = "") -> str:
+            """Add an event. start/end are ISO 8601 date-times (local time if no zone)."""
+            made = sv.create(
+                "event", {"title": title, "start_at": when(start), "end_at": when(end), "location": location}
+            )
+            return _out({"created": ev(made), "clashes": [ev(c) for c in made.get("clashes", [])]})
+
+        @tool
+        def move_event(event_id: str, new_start: str, new_end: str = "", occurrence: str = "") -> str:
+            """Move an event; it keeps its length unless new_end is given. For ONE occurrence of a repeating event
+            pass its `occurrence` value from agenda/find_events (the rest of the series stays)."""
+            e = sv.get("event", event_id)
+            start = datetime.fromisoformat(when(new_start))
+            if occurrence:
+                length = next(
+                    (
+                        datetime.fromisoformat(o["end_at"]) - datetime.fromisoformat(o["start_at"])
+                        for o in sv.agenda(
+                            datetime.fromisoformat(occurrence) - timedelta(minutes=1),
+                            datetime.fromisoformat(occurrence) + timedelta(days=1),
+                        )
+                        if o["event_id"] == event_id and o["occurrence"] == occurrence
+                    ),
+                    None,
+                )
+                if length is None:
+                    raise Invalid(f"{occurrence} is not an occurrence of this event")
+                end = datetime.fromisoformat(when(new_end)) if new_end else start + length
+                done = sv.change_occurrence(event_id, occurrence, e["version"], start.isoformat(), end.isoformat())
+            else:
+                length = datetime.fromisoformat(e["end_at"]) - datetime.fromisoformat(e["start_at"])
+                end = datetime.fromisoformat(when(new_end)) if new_end else start + length
+                done = sv.update(
+                    "event", event_id, e["version"], {"start_at": start.isoformat(), "end_at": end.isoformat()}
+                )
+            return _out(
+                {
+                    "moved": ev({**done, "start_at": start.isoformat(), "end_at": end.isoformat()}),
+                    "clashes": [ev(c) for c in done.get("clashes", [])],
+                }
+            )
+
+        @tool
+        def cancel_event(event_id: str, occurrence: str = "") -> str:
+            """Cancel an event (it goes to the trash and can be restored), or only one occurrence of a series."""
+            e = sv.get("event", event_id)
+            if occurrence:
+                sv.change_occurrence(event_id, occurrence, e["version"], cancel=True)
+                return _out({"cancelled_occurrence": occurrence, "title": e["title"]})
+            sv.delete("event", event_id, e["version"])
+            return _out({"cancelled": e["title"], "restorable": True})
+
+        @tool
+        def list_tasks(status: str = "open") -> str:
+            """Tasks with this status: open, done, cancelled or all."""
+            found = sv.list("task") if status == "all" else sv.list("task", status=status)
+            return _out([tk(t) for t in found[:50]] or f"no {status} tasks")
+
+        @tool
+        def find_tasks(text: str) -> str:
+            """Tasks whose title or notes contain this text (any case), in any status."""
+            hits = [t for t in sv.list("task") if text.casefold() in (t["title"] + " " + t["notes"]).casefold()]
+            return _out([tk(t) for t in hits[:20]] or f"no task mentions {text!r}")
+
+        @tool
+        def create_task(title: str, due: str = "", notes: str = "") -> str:
+            """Add a task; due is an ISO 8601 date-time (local time if no zone) or empty."""
+            return _out(
+                {
+                    "created": tk(
+                        sv.create("task", {"title": title, "notes": notes, "due_at": when(due) if due else None})
+                    )
+                }
+            )
+
+        @tool
+        def update_task(task_id: str, title: str = "", due: str = "", status: str = "", notes: str = "") -> str:
+            """Change a task: only the fields given change. status: open, done or cancelled. due='none' clears it."""
+            t = sv.get("task", task_id)
+            changes: dict[str, Any] = {k: v for k, v in (("title", title), ("status", status), ("notes", notes)) if v}
+            if due:
+                changes["due_at"] = None if due.lower() == "none" else when(due)
+            if not changes:
+                raise Invalid("nothing to change: give title, due, status or notes")
+            return _out({"updated": tk(sv.update("task", task_id, t["version"], changes))})
+
+        @tool
+        def remember(fact: str) -> str:
+            """Save a lasting preference or commitment of the user, in one short sentence."""
+            fact = fact.strip()
+            if not 3 <= len(fact) <= 500:
+                raise Invalid("a preference is 3 to 500 characters")
+            if any(m["content"].casefold() == fact.casefold() for m in self._memories()):
+                return _out({"already_saved": fact})
+            return _out({"saved": sv.create("memory", {"content": fact})["content"]})
+
+        @tool
+        def forget(memory_id: str) -> str:
+            """Delete a saved preference (by its id from list_memories)."""
+            m = sv.get("memory", memory_id)
+            sv.delete("memory", memory_id, m["version"])
+            return _out({"forgotten": m["content"]})
+
+        @tool
+        def list_memories() -> str:
+            """The user's saved preferences and commitments, with their ids."""
+            return _out([{"id": m["id"], "fact": m["content"]} for m in self._memories()] or "nothing saved yet")
+
+        everything = {
+            t.name: t
+            for t in (
+                agenda,
+                find_events,
+                create_event,
+                move_event,
+                cancel_event,
+                list_tasks,
+                find_tasks,
+                create_task,
+                update_task,
+                remember,
+                forget,
+                list_memories,
+            )
+        }
+        return [everything[n] for n in names]
+
+    # ------------------------------------------------------------------ one turn
+    def chat(
+        self,
+        name: str,
+        message: str,
+        conversation_id: str | None = None,
+        model: str | None = None,
+        turn: Turn | None = None,
+    ) -> dict[str, Any]:
+        cfg, s, turn = self.config(self._name(name)), self.settings(), turn or Turn()
+        message = redact((message or "").strip())  # a pasted key is never stored nor sent to a model
+        if not message or len(message) > MAX_MESSAGE:
+            raise Invalid(f"the message must be 1 to {MAX_MESSAGE} characters")
+        use = model or cfg["model"]  # None = the default model
+        warnings = []
+        if use:
+            checked = self.gateway.check(use, probe=False)
+            if not checked["ok"]:
+                raise ModelUnavailable("; ".join(checked["problems"]), checked)
+            warnings = checked["warnings"]
+        if conversation_id:
+            self.services.get("conversation", conversation_id)
+        else:
+            conversation_id = self.services.create("conversation", {"title": message[:60]})["id"]
+        history, left_out = self._history(conversation_id, s.llm_history_tokens)
+        self.services.add_message(conversation_id, "user", message)
+        tz = ZoneInfo(s.timezone)
+        version = cfg["prompt_version"]
+        wording = self._rows("SELECT text FROM prompts WHERE assistant = ? AND version = ?", (name, version))[0]["text"]
+        now = datetime.now(tz)
+        system = [wording, COMMON, f"Now: {now:%A %Y-%m-%d %H:%M} ({s.timezone})."]
+        if cfg["style"]:
+            system.append(f"Style the user asked for: {cfg['style']}")
+        prefs = self._memories()
+        if prefs:
+            system.append(
+                "Saved preferences and commitments of the user (always follow them):\n"
+                + "\n".join(f"- {m['content']}" for m in prefs)
+            )
+        if left_out:
+            system.append(f"({left_out} earlier messages of this conversation are not shown.)")
+        turn_id = uuid.uuid4().hex
+        llm = GatewayChatModel(
+            gateway=self.gateway,
+            use_model=use,
+            context={
+                "assistant": name,
+                "conversation_id": conversation_id,
+                "turn_id": turn_id,
+                "prompt_version": version,
+            },
+        )
+        tools = self._tools(TOOLS[name], tz)
+        graph = _graph(llm, tools, turn.check)
+        state: dict[str, Any] = {"messages": [SystemMessage("\n\n".join(system)), *history, HumanMessage(message)]}
+        stopped = ""
+        try:
+            for step in graph.stream(state, {"recursion_limit": 2 * s.llm_max_steps + 1}, stream_mode="values"):
+                turn.check()
+                state = step
+        except GraphRecursionError:
+            stopped = f"(I stopped after {s.llm_max_steps} steps without finishing; please say what to do next.)"
+        last = state["messages"][-1]
+        answer = redact(stopped or text_of(last).strip() or "(no answer)")
+        used = [m.name for m in state["messages"] if isinstance(m, ToolMessage)]
+        calls = self._rows(
+            "SELECT model, status, cost FROM llm_calls WHERE turn_id = ? ORDER BY created_at, attempt", (turn_id,)
+        )
+        cost = round(sum(c["cost"] for c in calls), 8)
+        models = sorted({c["model"] for c in calls if c["status"] == "ok"})
+        saved = self.services.add_message(conversation_id, "assistant", answer)
+        self._write(
+            "INSERT INTO replies VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (saved["id"], conversation_id, name, version, turn_id, json.dumps(models), cost, _now()),
+        )
+        OBSERVER.record(
+            "assistant.turn",
+            assistant=name,
+            turn_id=turn_id,
+            model_calls=len(calls),
+            tools=used,
+            cost_usd=cost,
+            history_left_out=left_out,
+        )
+        return {
+            "conversation_id": conversation_id,
+            "message_id": saved["id"],
+            "assistant": name,
+            "reply": answer,
+            "models": models,
+            "cost_usd": cost,
+            "tools_used": used,
+            "prompt_version": version,
+            "turn_id": turn_id,
+            "warnings": warnings,
+            "history_left_out": left_out,
+        }
+
+
+def _graph(llm: GatewayChatModel, tools: list[BaseTool], check: Callable[[], None]) -> Any:
+    """model -> (tools -> model)* -> end. Tool errors go back to the model as text, so it can explain or retry."""
+    bound = llm.bind_tools(tools) if tools else llm
+
+    def model(state: MessagesState) -> dict[str, Any]:
+        check()
+        return {"messages": [bound.invoke(state["messages"])]}
+
+    g = StateGraph(MessagesState)
+    g.add_node("model", model)
+    g.add_edge(START, "model")
+    if tools:
+        g.add_node("tools", ToolNode(tools, handle_tool_errors=_tool_error))
+        g.add_conditional_edges("model", tools_condition, {"tools": "tools", END: END})
+        g.add_edge("tools", "model")
+    else:
+        g.add_edge("model", END)
+    return g.compile()
+
+
+def _tool_error(exc: Exception) -> str:
+    if isinstance(exc, ServiceError):
+        return f"That did not work: {exc}"
+    return f"That did not work ({type(exc).__name__}): {exc}"
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def attach(jobs: Any, providers: Any = None) -> Assistants:
+    """Give the M4 job system the assistants: a turn runs as an "assistant" job (limiter, feed, cancel)."""
+    gateway = Gateway(jobs.store, jobs.settings, jobs.feed, providers)
+    found = Assistants(jobs.services, gateway, jobs.settings)
+
+    def run(ctx: Any, p: dict[str, Any]) -> dict[str, Any]:
+        ctx.progress(0.1, f"{p['assistant']} assistant is thinking")
+        return found.chat(p["assistant"], p["message"], p.get("conversation_id"), p.get("model"), Turn(ctx.check))
+
+    jobs.handlers["assistant"] = run
+    jobs.assistants = found
+    return found
+'@
+#<<<<< END STEP 4.05 <<<<< copy up to the line above
+You should see:    wrote src/assistant/assistants.py
+
+--- STEP 4.06: src/assistant/services.py - CHANGED in M5 (replaces the old file), 275 lines. saved preferences (memory) and conversations through the services
+#>>>>> BEGIN STEP 4.06 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/services.py' @'
+"""Service layer: the application rules for calendar, tasks, notes and files, however they are called.
+
+The HTTP API (api.py) is a thin layer over this; later milestones (agents) call it directly.
+Rules enforced here, never in the transport:
+- every change to an existing record needs the version the caller last saw (stale-copy protection);
+- event times need a time zone; series rules and exceptions follow recurrence.py;
+- a new or moved event reports the events it clashes with (it is still saved: double-booking is allowed);
+- every file operation is confined to the user's workspaces (workspace.py);
+- hooks are told about task and event changes after they are saved.
+Errors are ServiceError subclasses with a stable code; api.py turns them into HTTP responses.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import recurrence
+from .hooks import Hooks
+from .observe import OBSERVER
+from .settings import Settings
+from .store import ConflictError, NotFoundError, Store
+from .workspace import OutsideWorkspace, resolve
+
+KINDS = ("task", "event", "note", "memory", "conversation")  # memory, conversation: used by the M5 assistants
+CLASH_HORIZON = timedelta(days=90)
+CACHE_SECONDS, CACHE_ENTRIES = 300, 64  # calendar answers: reused at most 5 minutes, at most 64 kept
+SERIES_FIELDS = {"start_at", "end_at", "timezone", "recurrence"}
+
+
+class ServiceError(Exception):
+    status, code = 400, "bad_request"
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
+
+class NotFound(ServiceError):
+    status, code = 404, "not_found"
+
+
+class Invalid(ServiceError):
+    status, code = 422, "invalid_input"
+
+
+class Forbidden(ServiceError):
+    status, code = 403, "outside_workspace"
+
+
+class Conflict(ServiceError):
+    status, code = 409, "conflict"
+
+
+def _aware(value: Any, name: str) -> datetime:
+    when = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    if when.tzinfo is None:
+        raise Invalid(f"{name} must include a time zone, e.g. 2026-12-16T09:00:00+05:30")
+    return when.astimezone(UTC)
+
+
+class Services:
+    def __init__(self, store: Store, settings: Callable[[], Settings], hooks: Hooks) -> None:
+        self.store, self.settings, self.hooks = store, settings, hooks
+        self._cache: dict[tuple[str, str], tuple[tuple[int, int], list[dict[str, Any]], float]] = {}
+
+    # ------------------------------------------------------------------ records (tasks, events, notes)
+    def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except NotFoundError as exc:
+            raise NotFound(str(exc)) from None
+        except ConflictError as exc:
+            fields = {f: {"yours": mine, "saved": saved} for f, (mine, saved) in exc.fields.items()}
+            raise Conflict(f"{exc} - reload it and try again", {"fields": fields, "current": exc.current}) from None
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+
+    def _kind(self, kind: str) -> str:
+        if kind not in KINDS:
+            raise NotFound(f"unknown kind {kind!r}")
+        return kind
+
+    def _event_values(self, values: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, Any]:
+        if "exceptions" in values:
+            raise Invalid("exceptions are changed one occurrence at a time (move or cancel an occurrence)")
+        if "timezone" in values:
+            try:
+                ZoneInfo(values["timezone"])
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                raise Invalid(f"unknown time zone {values['timezone']!r}, e.g. Europe/London") from None
+        if "recurrence" in values:
+            values["recurrence"] = self._call(recurrence.validate, values["recurrence"])
+        if current is not None and SERIES_FIELDS & values.keys() and current.get("recurrence"):
+            values["exceptions"] = {}  # the series moved: old one-off changes no longer line up
+        return values
+
+    def clashes(self, event: dict[str, Any]) -> list[dict[str, Any]]:
+        """Other events overlapping this one within the next CLASH_HORIZON (series included)."""
+        start = datetime.fromisoformat(event["start_at"])
+        mine = recurrence.occurrences(event, start, start + CLASH_HORIZON)
+        found = []
+        for other in self.store.list("event"):
+            if other["id"] == event["id"]:
+                continue
+            for theirs in recurrence.occurrences(other, start, start + CLASH_HORIZON):
+                if any(o["start_at"] < theirs["end_at"] and theirs["start_at"] < o["end_at"] for o in mine):
+                    found.append(theirs)
+        return sorted(found, key=lambda o: o["start_at"])[:20]
+
+    def _done(self, kind: str, record: dict[str, Any], change: str) -> dict[str, Any]:
+        if kind in ("task", "event"):
+            self.hooks.emit(f"{kind}.{change}", record)
+        if kind == "event" and change != "deleted":
+            record = {**record, "clashes": self.clashes(record)}
+        return record
+
+    def create(self, kind: str, values: dict[str, Any]) -> dict[str, Any]:
+        if self._kind(kind) == "event":
+            values = self._event_values(dict(values))
+        return self._done(kind, self._call(self.store.create, kind, **values), "created")
+
+    def get(self, kind: str, record_id: str) -> dict[str, Any]:
+        return self._call(self.store.get, self._kind(kind), record_id)
+
+    def list(self, kind: str, **filters: Any) -> list[dict[str, Any]]:
+        return self._call(self.store.list, self._kind(kind), **{k: v for k, v in filters.items() if v is not None})
+
+    def update(self, kind: str, record_id: str, version: int, changes: dict[str, Any]) -> dict[str, Any]:
+        """version = the version the caller last saw. Changes by others to other fields are merged;
+        the same field changed by someone else -> Conflict with both values (nothing is saved)."""
+        if not changes:
+            raise Invalid("nothing to change")
+        if self._kind(kind) == "event":
+            changes = self._event_values(dict(changes), self.get(kind, record_id))
+        record = self._call(self.store.update, kind, record_id, expected_version=version, **changes)
+        return self._done(kind, record, "updated")
+
+    def delete(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        """Moves to the trash; refused if the record changed since `version`."""
+        record = self.get(kind, record_id)
+        affected = self._call(self.store.delete, kind, record_id, expected_version=version)
+        self._done(kind, {**record, "deleted": True}, "deleted")
+        return affected
+
+    def history(self, kind: str, record_id: str) -> list[dict[str, Any]]:
+        """All saved versions, also for a record in the trash (so it can be looked at before restoring)."""
+        versions = self.store.history(self._kind(kind), record_id)
+        if not versions:
+            raise NotFound(f"{kind} {record_id} not found")
+        return versions
+
+    def restore_version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        return self._done(kind, self._call(self.store.restore_version, self._kind(kind), record_id, version), "updated")
+
+    # ------------------------------------------------------------------ conversations (M5)
+    def add_message(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
+        return self._call(self.store.add_message, conversation_id, role, content)
+
+    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        self.get("conversation", conversation_id)
+        return self.store.messages(conversation_id)
+
+    def search(self, text: str) -> list[dict[str, Any]]:
+        return self.store.search(text)
+
+    # ------------------------------------------------------------------ calendar
+    def agenda(self, start: Any, end: Any) -> list[dict[str, Any]]:
+        """Every occurrence (series expanded, exceptions applied) overlapping [start, end)."""
+        return self.agenda_cached(start, end)[0]
+
+    def agenda_cached(self, start: Any, end: Any) -> tuple[list[dict[str, Any]], bool]:
+        """Same as agenda, reusing an earlier answer ONLY if no event changed since (M4 cache).
+        The fingerprint is the newest event history entry plus their count: every create, change,
+        delete, restore or clean-up of any event changes it, so a cached answer is never out of date."""
+        begin, finish = _aware(start, "start"), _aware(end, "end")
+        if not timedelta(0) < finish - begin <= timedelta(days=366):
+            raise Invalid("end must be after start, at most 366 days later")
+        stamp = tuple(
+            self.store.conn.execute(
+                "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM history WHERE kind = 'event'"
+            ).fetchone()
+        )
+        key, now = (begin.isoformat(), finish.isoformat()), time.monotonic()
+        cached = self._cache.get(key)
+        if cached and cached[0] == stamp and now - cached[2] < CACHE_SECONDS:
+            OBSERVER.record("cache", name="calendar", hit=True)
+            return [dict(o) for o in cached[1]], True
+        found = sorted(
+            (o for e in self.store.list("event") for o in recurrence.occurrences(e, begin, finish)),
+            key=lambda o: o["start_at"],
+        )
+        self._cache[key] = (stamp, found, now)
+        while len(self._cache) > CACHE_ENTRIES:
+            self._cache.pop(next(iter(self._cache)))
+        OBSERVER.record("cache", name="calendar", hit=False)
+        return [dict(o) for o in found], False
+
+    def change_occurrence(
+        self,
+        event_id: str,
+        occurrence: str,
+        version: int,
+        start_at: Any = None,
+        end_at: Any = None,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Move or cancel ONE occurrence of a repeating event; the rest of the series is unchanged."""
+        event = self.get("event", event_id)
+        original = _aware(occurrence, "occurrence")
+        if not event.get("recurrence") or not recurrence.is_occurrence(event, original):
+            raise NotFound(f"{occurrence} is not an occurrence of this event")
+        exceptions = dict(event.get("exceptions") or {})
+        if cancel:
+            exceptions[original.isoformat()] = None
+        else:
+            if start_at is None or end_at is None:
+                raise Invalid("give start_at and end_at to move an occurrence, or cancel: true")
+            begin, finish = _aware(start_at, "start_at"), _aware(end_at, "end_at")
+            if finish < begin or abs(begin - original) > recurrence.MAX_MOVE:
+                raise Invalid("an occurrence must end after it starts and move by at most 30 days")
+            exceptions[original.isoformat()] = {"start_at": begin.isoformat(), "end_at": finish.isoformat()}
+        record = self._call(self.store.update, "event", event_id, expected_version=version, exceptions=exceptions)
+        return self._done("event", record, "updated")
+
+    # ------------------------------------------------------------------ files (always inside a workspace)
+    def _path(self, workspace: str, path: str) -> Any:
+        try:
+            return resolve(self.settings().workspaces, workspace, path)
+        except OutsideWorkspace as exc:
+            raise Forbidden(str(exc)) from None
+
+    def workspaces(self) -> list[dict[str, str]]:
+        return [{"name": w.name, "path": str(w)} for w in self.settings().workspaces]
+
+    def list_files(self, workspace: str, path: str = "") -> list[dict[str, Any]]:
+        folder = self._path(workspace, path)
+        if not folder.is_dir():
+            raise NotFound(f"folder {path!r} not found in {workspace!r}")
+        return [
+            {"name": p.name, "folder": p.is_dir(), "bytes": p.stat().st_size if p.is_file() else None}
+            for p in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        ]
+
+    def read_file(self, workspace: str, path: str) -> str:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        if target.stat().st_size > self.settings().max_request_bytes:
+            raise Invalid("file is larger than max_request_bytes")
+        try:
+            return target.read_bytes().decode("utf-8")  # exactly as stored, line endings included
+        except UnicodeDecodeError:
+            raise Invalid("only UTF-8 text files can be read through the API") from None
+
+    def write_file(self, workspace: str, path: str, content: str) -> dict[str, Any]:
+        target = self._path(workspace, path)
+        if target.is_dir():
+            raise Invalid(f"{path!r} is a folder")
+        if not target.parent.is_dir():
+            raise NotFound(f"folder for {path!r} does not exist in {workspace!r}")
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(content, encoding="utf-8", newline="")
+        os.replace(tmp, target)  # all or nothing
+        return {"workspace": workspace, "path": path, "bytes": target.stat().st_size}
+
+    def delete_file(self, workspace: str, path: str) -> None:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        target.unlink()
+'@
+#<<<<< END STEP 4.06 <<<<< copy up to the line above
+You should see:    wrote src/assistant/services.py
+
+--- STEP 4.07: src/assistant/settings.py - CHANGED in M5 (replaces the old file), 327 lines. adds the Claude key names and the retry/fallback/timeout/history settings
+#>>>>> BEGIN STEP 4.07 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token and the LLM keys) are accepted only from .env or the environment.
+The Claude key may be ASSISTANT_ANTHROPIC_API_KEY, the usual ANTHROPIC_API_KEY, or ASSISTANT_LLM_API_KEY (M1).
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import re
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key", "anthropic_api_key", "openai_api_key"})
+PLAIN_KEYS = {"ANTHROPIC_API_KEY": "anthropic_api_key", "OPENAI_API_KEY": "openai_api_key"}  # usual provider names
+# M5: kinds of model-call failure, used by llm_retry_on and llm_fallback_on (see docs/llm-rules.md)
+FAILURES = (
+    "timeout",
+    "rate_limit",
+    "overloaded",
+    "server_error",
+    "connection",
+    "bad_output",
+    "auth",
+    "credit",
+    "not_found",
+    "bad_request",
+)
+LISTS = {"llm_retry_on", "llm_fallback_on", "llm_fallbacks"}
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+WHOLE_NUMBERS = {
+    "port": (1, 65535),
+    "trash_days": (1, 3650),
+    "history_days": (1, 36500),
+    "rate_limit_per_minute": (1, 100_000),
+    "max_request_bytes": (1024, 100 * 1024 * 1024),
+    "max_background_jobs": (1, 16),
+    "job_max_attempts": (1, 20),
+    "job_retry_seconds": (1, 3600),
+    "max_upload_bytes": (1024, 10 * 1024**3),
+    "llm_timeout_seconds": (1, 600),
+    "llm_retries": (0, 10),
+    "llm_retry_wait_seconds": (0, 300),
+    "llm_max_tokens": (16, 64000),
+    "llm_history_tokens": (200, 200_000),
+    "llm_max_steps": (1, 50),
+}
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+    trash_days: int = 30  # deleted records stay restorable this long (M2 retention)
+    history_days: int = 365  # old versions are kept this long (the newest 10 always stay)
+    workspaces: tuple[Path, ...] = ()  # the ONLY folders file operations may touch (M3); none = no file access
+    rate_limit_per_minute: int = 600  # API requests allowed per minute; more get 429 Too Many Requests
+    max_request_bytes: int = 1_048_576  # larger request bodies get 413 Payload Too Large
+    hook_command: str = ""  # run after tasks/events change; the change arrives as JSON on stdin
+    max_background_jobs: int = 2  # background jobs running at once (M4 work limiter); requests are never queued
+    job_max_attempts: int = 5  # tries before a failing job is marked dead (kept, visible, retryable by hand)
+    job_retry_seconds: int = 10  # first retry wait; doubles each time (10 s, 20 s, 40 s, ... at most 1 hour)
+    max_upload_bytes: int = 200 * 1024 * 1024  # largest file accepted by a resumable upload
+    # M5 - LLM gateway. Keys: .env or environment only. Everything below changes while running.
+    anthropic_api_key: Secret = Secret()  # Claude; when empty, llm_api_key is used for Claude
+    openai_api_key: Secret = Secret()  # only used if the langchain-openai package is installed
+    llm_timeout_seconds: int = 60  # one model call taking longer counts as a "timeout" failure
+    llm_retries: int = 2  # extra tries on the same model for the failures in llm_retry_on
+    llm_retry_wait_seconds: int = 2  # wait before the first retry; doubles each time
+    llm_retry_on: tuple[str, ...] = ("timeout", "rate_limit", "overloaded", "server_error", "connection", "bad_output")
+    llm_fallback_on: tuple[str, ...] = FAILURES[:-1]  # then move on to the next model (bad_request: stop at once)
+    llm_fallbacks: tuple[str, ...] = ("claude-sonnet-5-5",)  # tried in this order after the chosen model
+    llm_max_tokens: int = 1024  # longest answer of one model call
+    llm_history_tokens: int = 4000  # how much of a conversation is sent each turn (saved preferences always are)
+    llm_max_steps: int = 8  # most model calls (and tool uses) in one assistant turn
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for plain, name in PLAIN_KEYS.items():  # ANTHROPIC_API_KEY etc.; the ASSISTANT_ name wins when both are set
+        if env.get(plain):
+            raw[name] = (env[plain], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _workspaces(value: object) -> tuple[Path, ...]:
+    """A list (config.toml) or text with ; between folders (environment, .env, --set)."""
+    items = value.split(";") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list of folders, e.g. workspaces = ['C:\\Users\\me\\Work']")
+    folders = []
+    for item in (i.strip() for i in items if i.strip()):
+        path = Path(item).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(f"{item!r} must be an existing folder given with its full path")
+        folders.append(path.resolve())
+    names = [f.name.lower() for f in folders]
+    if len(set(names)) != len(names):
+        raise ValueError("two workspace folders have the same name; each folder name must be unique")
+    return tuple(folders)
+
+
+def _list(name: str, value: object) -> tuple[str, ...]:
+    """A list (config.toml) or text with commas (environment, .env, --set); empty text = empty list."""
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list, e.g. timeout,rate_limit")
+    found = tuple(i.strip() for i in items if i.strip())
+    if name == "llm_fallbacks":
+        wrong = [i for i in found if not re.fullmatch(r"[A-Za-z0-9._:/-]+", i)]
+    else:
+        wrong = [i for i in found if i not in FAILURES]
+    if wrong:
+        allowed = "model names" if name == "llm_fallbacks" else ", ".join(FAILURES)
+        raise ValueError(f"unknown {', '.join(wrong)}; use {allowed}")
+    return found
+
+
+def _convert(name: str, value: object) -> object:
+    if name in WHOLE_NUMBERS:
+        low, high = WHOLE_NUMBERS[name]
+        try:
+            number = int(str(value))
+        except ValueError:
+            number = low - 1
+        if isinstance(value, bool) or not low <= number <= high:
+            raise ValueError(f"must be a whole number from {low} to {high}")
+        return number
+    if name == "workspaces":
+        return _workspaces(value)
+    if name in LISTS:
+        return _list(name, value)
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name == "hook_command":
+        return value.strip()
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.07 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.08: tests/test_api_llm.py - NEW, 210 lines. the M5 routes in-process: chat as jobs, errors, usage, keys in no response/log/table
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_api_llm.py' @'
+"""M5 routes in-process (no network, no live model): chat as M4 jobs, the gateway, usage, keys never shown."""
+
+import json
+import logging
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from llm_fakes import Fakes, http_error, reply, timeout_error
+
+from assistant import api, logs
+from assistant.assistants import attach
+from assistant.feed import Feed
+from assistant.jobs import JobSystem
+from assistant.observe import OBSERVER
+from assistant.redact import add_secret
+from assistant.services import Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+from assistant.uploads import Uploads
+
+TOKEN, KEY = "test-token-123", "sk-ant-api03-SECRET-DO-NOT-SHOW-123456789"
+H = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class FakeHooks:
+    def emit(self, event, record):
+        return None
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    s = Settings(
+        data_dir=tmp_path / "data",
+        api_token=Secret(TOKEN),
+        anthropic_api_key=Secret(KEY),
+        rate_limit_per_minute=10_000,
+        llm_retry_wait_seconds=0,
+        llm_retries=1,
+    )
+    s.data_dir.mkdir(parents=True)
+    add_secret(KEY)  # as serve() does at start
+    store = Store.open(s.data_dir)
+    jobs = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    Uploads(jobs)
+    fakes = Fakes()
+    attach(jobs, providers={"anthropic": fakes.provider()})
+    jobs.start()
+    client = TestClient(
+        api.create_app(Services(store, lambda: s, FakeHooks()), lambda: s, jobs), raise_server_exceptions=False
+    )
+    yield client, jobs, fakes
+    jobs.stop(2)
+    jobs.store.close()
+    store.close()
+
+
+def says(fakes, *items, model="claude-haiku-5-5"):
+    fakes.model(model).script = list(items)
+
+
+def test_chat_runs_as_a_job_and_the_conversation_can_be_read_back(ctx):
+    c, jobs, fakes = ctx
+    assert c.post("/v1/chat", json={"message": "hi"}).status_code == 401
+    says(fakes, reply("Morning!"))
+    r = c.post("/v1/chat", json={"assistant": "general", "message": "Good morning"}, headers=H)
+    assert r.status_code == 200 and r.json()["reply"] == "Morning!"
+    body = r.json()
+    job = c.get(f"/v1/jobs/{body['job_id']}", headers=H).json()
+    assert job["kind"] == "assistant" and job["status"] == "done" and job["max_attempts"] == 1
+    lines = c.get(f"/v1/conversations/{body['conversation_id']}/messages", headers=H).json()
+    assert [m["role"] for m in lines] == ["user", "assistant"] and lines[1]["models"] == ["claude-haiku-5-5"]
+    assert c.get("/v1/conversations", headers=H).json()[0]["messages"] == 2
+    ok = c.post(f"/v1/messages/{body['message_id']}/feedback", json={"rating": "up"}, headers=H)
+    assert (
+        ok.status_code == 200
+        and c.get(f"/v1/conversations/{body['conversation_id']}/messages", headers=H).json()[1]["rating"] == "up"
+    )
+    assert c.post("/v1/chat", json={"assistant": "pirate", "message": "x"}, headers=H).status_code == 422
+
+
+def test_chat_without_waiting_returns_the_job(ctx):
+    c, jobs, fakes = ctx
+    says(fakes, reply("later"))
+    r = c.post("/v1/chat", json={"message": "hello", "wait": False}, headers=H)
+    assert r.status_code == 202 and r.json()["follow"].startswith("/v1/jobs/")
+    end = time.monotonic() + 10
+    while jobs.get(r.json()["job_id"])["status"] != "done" and time.monotonic() < end:
+        time.sleep(0.05)
+    assert jobs.get(r.json()["job_id"])["result"]["reply"] == "later"
+
+
+def test_exhausted_and_unavailable_errors_are_clear(ctx):
+    c, _, fakes = ctx
+    says(fakes, timeout_error(), timeout_error())
+    says(fakes, http_error(500, "boom"), http_error(500, "boom"), model="claude-sonnet-5-5")
+    r = c.post("/v1/chat", json={"message": "anyone there?"}, headers=H)
+    err = r.json()["error"]
+    assert r.status_code == 503 and err["code"] == "llm_exhausted"
+    assert err["details"]["tried"] == [
+        "claude-haiku-5-5: timeout, timeout",
+        "claude-sonnet-5-5: server_error, server_error",
+    ]
+    bad = c.post("/v1/chat", json={"message": "x", "model": "claude-imaginary"}, headers=H)
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "model_unavailable"
+
+
+def test_default_model_change_over_http(ctx):
+    c, _, _ = ctx
+    r = c.put("/v1/llm/default", json={"model": "claude-opus-5-5"}, headers=H)
+    assert r.status_code == 409 and r.json()["error"]["code"] == "confirm_needed"
+    assert c.get("/v1/llm/default", headers=H).json()["default"] == "claude-haiku-5-5"
+    r = c.put("/v1/llm/default", json={"model": "claude-opus-5-5", "confirm": True}, headers=H)
+    assert r.status_code == 200 and r.json()["previous"] == "claude-haiku-5-5"
+    assert c.put("/v1/llm/default", json={"model": "nope"}, headers=H).status_code == 422
+    checked = c.post("/v1/llm/check", json={"model": "claude-fable-5-2"}, headers=H).json()
+    assert checked["ok"] and checked["compared_with"] == "claude-opus-5-5" and checked["warnings"]
+
+
+def test_catalog_providers_and_assistants_over_http(ctx):
+    c, _, _ = ctx
+    new = {"id": "claude-test-1", "input_price": 1, "output_price": 5, "tier": 2}
+    assert c.post("/v1/llm/models", json=new, headers=H).status_code == 201
+    assert c.patch("/v1/llm/models/claude-test-1", json={"enabled": False}, headers=H).json()["enabled"] is False
+    assert c.patch("/v1/llm/models/claude-haiku-5-5", json={"enabled": False}, headers=H).status_code == 409
+    (prov,) = c.get("/v1/llm/providers", headers=H).json()
+    assert prov["key"] == "set" and prov["available"] and len(prov["models"]) == 5
+    names = [a["name"] for a in c.get("/v1/assistants", headers=H).json()]
+    assert names == ["general", "personal", "calendar", "tasks"]
+    r = c.put("/v1/assistants/tasks", json={"style": "short answers"}, headers=H)
+    assert r.json()["style"] == "short answers"
+    v2 = c.post("/v1/assistants/tasks/prompts", json={"text": "You manage tasks. Be brief and exact."}, headers=H)
+    assert v2.status_code == 201 and v2.json()["version"] == 2
+    assert [p["active"] for p in c.get("/v1/assistants/tasks/prompts", headers=H).json()] == [False, True]
+
+
+def test_usage_total_and_which_model_handled_a_request(ctx):
+    c, _, fakes = ctx
+    says(fakes, timeout_error(), timeout_error())
+    says(fakes, reply("ok", tokens=(1000, 200)), model="claude-sonnet-5-5")
+    body = c.post("/v1/chat", json={"message": "hello"}, headers=H).json()
+    assert body["models"] == ["claude-sonnet-5-5"]
+    u = c.get("/v1/llm/usage", headers=H).json()
+    assert u["total_cost_usd"] == round((1000 * 2 + 200 * 10) / 1e6, 6) and u["failed"] == 2 and u["requests"] == 1
+    (call,) = [x for x in c.get(f"/v1/llm/calls?turn_id={body['turn_id']}", headers=H).json() if x["status"] == "ok"]
+    req = c.get(f"/v1/llm/requests/{call['request_id']}", headers=H).json()
+    assert req["handled_by"] == "claude-sonnet-5-5 (fallback 1 after claude-haiku-5-5)" and len(req["tries"]) == 3
+    assert call["input"][-1] == {"role": "human", "content": "hello"} and call["output"]["text"] == "ok"
+    by_day = c.get("/v1/llm/usage?by=day", headers=H).json()["groups"]
+    assert len(by_day) == 1
+
+
+def test_saved_preferences_can_be_seen_and_removed(ctx):
+    c, _, fakes = ctx
+    says(fakes, reply(tool_calls=[("remember", {"fact": "Never schedule anything on Fridays"})]), reply("Saved."))
+    c.post("/v1/chat", json={"assistant": "personal", "message": "Remember: never schedule on Fridays"}, headers=H)
+    (m,) = c.get("/v1/memories", headers=H).json()
+    assert m["content"] == "Never schedule anything on Fridays"
+    assert c.delete(f"/v1/memories/{m['id']}", headers={**H, "If-Match": '"1"'}).status_code == 200
+
+
+def test_keys_never_appear_in_responses_logs_or_observability(ctx, tmp_path):
+    c, jobs, fakes = ctx
+    logs.setup("DEBUG", tmp_path / "logs")
+    OBSERVER.configure(tmp_path / "obs")
+    with OBSERVER.run("serve"):
+        says(fakes, http_error(401, f"invalid x-api-key {KEY}"))
+        says(fakes, reply(f"I see {KEY}"), model="claude-sonnet-5-5")
+        bodies = [c.post("/v1/chat", json={"message": f"key {KEY}"}, headers=H).text]
+        for path in (
+            "/v1/llm/providers",
+            "/v1/llm/models",
+            "/v1/llm/usage",
+            "/v1/llm/calls",
+            "/v1/conversations",
+            "/v1/llm/default",
+            "/v1/assistants",
+            "/v1/jobs",
+            "/openapi.json",
+        ):
+            bodies.append(c.get(path, headers=H).text)
+        logging.getLogger("assistant.test").warning("model said %s", KEY)
+    for h in logging.getLogger().handlers:
+        h.flush()
+    files = "".join(
+        p.read_text() for p in [*(tmp_path / "logs").rglob("*"), *(tmp_path / "obs").rglob("*")] if p.is_file()
+    )
+    assert KEY not in "".join(bodies) and KEY not in files and "llm.call" in files
+    conn = jobs.store.conn
+    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    stored = "".join(str(tuple(row)) for t in tables for row in conn.execute(f"SELECT * FROM [{t}]"))
+    assert "llm_calls" in tables and KEY not in stored  # not in any table of the database
+    assert json.loads(bodies[0])["reply"] == "I see ********"
+
+
+def test_an_interrupted_turn_is_not_run_again_after_a_restart(tmp_path):
+    s = Settings(data_dir=tmp_path / "data")
+    s.data_dir.mkdir(parents=True)
+    first = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    attach(first, providers={"anthropic": Fakes().provider()})
+    turn = first.enqueue("assistant", {"assistant": "tasks", "message": "create the task"})
+    first._claim()  # it was running when the app died
+    first.store.close()
+    second = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    attach(second, providers={"anthropic": Fakes().provider()})
+    second.start()
+    second.stop(1)
+    job = second.get(turn["id"])
+    assert job["status"] == "cancelled" and "not run again on its own" in job["why"]
+    second.store.close()
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote tests/test_api_llm.py
+
+--- STEP 4.09: tests/test_gateway.py - NEW, 239 lines. retry, fallback, exhausted error, default-model checks, cost and total, keys never shown
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_gateway.py' @'
+"""LLM gateway (M5) with scripted models: retry, fallback, the exhausted error, default-model checks, cost."""
+
+import json
+import os
+from dataclasses import replace
+
+import pytest
+from langchain_core.messages import HumanMessage
+from llm_fakes import Fakes, http_error, reply, timeout_error
+
+from assistant.gateway import CallFailed, ConfirmNeeded, Exhausted, Gateway, ModelUnavailable, classify
+from assistant.services import Conflict, Invalid, NotFound
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+
+KEY = "sk-ant-api03-SECRET-DO-NOT-SHOW-123456789"
+HI = [HumanMessage("hello")]
+
+
+@pytest.fixture
+def gw(tmp_path):
+    box = {"s": Settings(data_dir=tmp_path, anthropic_api_key=Secret(KEY), llm_retry_wait_seconds=1)}
+    store = Store.open(tmp_path)
+    fakes, slept = Fakes(), []
+    g = Gateway(store, lambda: box["s"], providers={"anthropic": fakes.provider()}, sleep=slept.append)
+    yield g, fakes, box, slept
+    store.close()
+
+
+def script(fakes, model, *items):
+    fakes.model(model).script = list(items)
+
+
+def test_failures_are_retried_with_growing_waits_on_the_same_model(gw):
+    g, fakes, _, slept = gw
+    script(fakes, "claude-haiku-5-5", timeout_error(), http_error(529, "Overloaded"), reply("fine"))
+    msg = g.call(HI)
+    assert msg.content == "fine" and msg.response_metadata["gateway"]["attempts"] == 3
+    assert slept == [1, 2]  # llm_retry_wait_seconds, then twice as long
+    tries = g.request(msg.response_metadata["gateway"]["request_id"])["tries"]
+    assert [(t["status"], t["error_kind"]) for t in tries] == [
+        ("error", "timeout"),
+        ("error", "overloaded"),
+        ("ok", None),
+    ]
+    assert tries[2]["reason"] == "retry 2 (overloaded)"
+
+
+def test_rate_limit_waits_as_long_as_the_provider_asks(gw):
+    g, fakes, _, slept = gw
+    script(fakes, "claude-haiku-5-5", http_error(429, "slow down", {"retry-after": "7"}), reply("ok"))
+    g.call(HI)
+    assert slept == [7.0]
+
+
+def test_odd_empty_answer_counts_as_a_failure_and_is_retried(gw):
+    g, fakes, _, _ = gw
+    script(fakes, "claude-haiku-5-5", reply(""), reply("real answer"))
+    assert g.call(HI).content == "real answer"
+    assert g.calls(limit=5)[-1]["error_kind"] == "bad_output"
+
+
+def test_falls_back_to_the_next_model_when_retries_are_used_up(gw):
+    g, fakes, _, _ = gw
+    script(fakes, "claude-haiku-5-5", timeout_error(), timeout_error(), timeout_error())
+    script(fakes, "claude-sonnet-5-5", reply("from sonnet"))
+    msg = g.call(HI)
+    meta = msg.response_metadata["gateway"]
+    assert msg.content == "from sonnet" and meta["model"] == "claude-sonnet-5-5"
+    assert meta["reason"] == "fallback 1 after claude-haiku-5-5" and meta["attempts"] == 4
+    assert g.request(meta["request_id"])["handled_by"] == "claude-sonnet-5-5 (fallback 1 after claude-haiku-5-5)"
+
+
+def test_credit_run_out_moves_straight_to_another_provider(gw):
+    g, fakes, box, _ = gw
+    other = Fakes()
+    g.providers = {"anthropic": fakes.provider(), "spare": other.provider("spare", keys=("openai_api_key",))}
+    g.add_model("spare-mini", {"provider": "spare", "input_price": 0.2, "output_price": 0.8, "tier": 1})
+    box["s"] = replace(box["s"], openai_api_key=Secret("sk-other-key-999999"), llm_fallbacks=("spare-mini",))
+    script(fakes, "claude-haiku-5-5", http_error(400, "Your credit balance is too low to access the API"))
+    script(other, "spare-mini", reply("from the other provider"))
+    msg = g.call(HI)
+    assert msg.content == "from the other provider"
+    tries = g.request(msg.response_metadata["gateway"]["request_id"])["tries"]
+    assert [t["error_kind"] for t in tries] == ["credit", None]  # credit is not retried on the same key
+
+
+def test_what_is_retried_and_what_falls_back_are_settings(gw):
+    g, fakes, box, slept = gw
+    box["s"] = replace(box["s"], llm_retries=0, llm_fallbacks=("claude-opus-5-5", "claude-sonnet-5-5"))
+    script(fakes, "claude-haiku-5-5", timeout_error())
+    script(fakes, "claude-opus-5-5", timeout_error())
+    script(fakes, "claude-sonnet-5-5", reply("third in the order"))
+    assert g.call(HI).content == "third in the order" and slept == []  # no retries, the order is the setting's
+    box["s"] = replace(box["s"], llm_retries=2, llm_retry_on=(), llm_fallback_on=())
+    script(fakes, "claude-haiku-5-5", timeout_error())
+    with pytest.raises(CallFailed, match="not passed to another model"):
+        g.call(HI)  # nothing is retried and nothing falls back
+    assert slept == []
+
+
+def test_bad_request_stops_at_once(gw):
+    g, fakes, _, _ = gw
+    script(fakes, "claude-haiku-5-5", http_error(400, "messages: text content blocks must be non-empty"))
+    with pytest.raises(CallFailed) as err:
+        g.call(HI)
+    assert err.value.details["tried"] == ["claude-haiku-5-5: bad_request"]
+
+
+def test_exhausted_error_says_everything_that_was_tried(gw):
+    g, fakes, box, _ = gw
+    g.update_model("claude-opus-5-5", {"enabled": False})
+    box["s"] = replace(box["s"], llm_retries=1, llm_fallbacks=("claude-opus-5-5", "claude-sonnet-5-5"))
+    script(fakes, "claude-haiku-5-5", timeout_error(), http_error(500, "boom"))
+    script(fakes, "claude-sonnet-5-5", http_error(429, "rate"), http_error(429, "rate"))
+    with pytest.raises(Exhausted) as err:
+        g.call(HI)
+    assert err.value.status == 503 and err.value.code == "llm_exhausted"
+    assert err.value.details["tried"] == [
+        "claude-haiku-5-5: timeout, server_error",
+        "claude-opus-5-5: skipped (claude-opus-5-5 is disabled in the catalog)",
+        "claude-sonnet-5-5: rate_limit, rate_limit",
+    ]
+    assert "every model and retry was used up" in str(err.value)
+    assert [c["status"] for c in sorted(g.calls(limit=10), key=lambda c: c["attempt"])] == [
+        "error",
+        "error",
+        "skipped",
+        "error",
+        "error",
+    ]
+
+
+def test_failure_kinds():
+    assert classify(timeout_error())[0] == "timeout"
+    assert classify(TimeoutError())[0] == "timeout"
+    assert classify(ConnectionRefusedError())[0] == "connection"
+    for status, kind in [
+        (401, "auth"),
+        (404, "not_found"),
+        (429, "rate_limit"),
+        (500, "server_error"),
+        (529, "overloaded"),
+        (400, "bad_request"),
+    ]:
+        assert classify(http_error(status, "x"))[0] == kind
+    assert classify(ValueError("a bug"))[0] == "unexpected"
+
+
+def test_default_model_change_is_checked_and_warned(gw):
+    g, fakes, box, _ = gw
+    with pytest.raises(NotFound):
+        g.model("claude-imaginary")
+    with pytest.raises(ModelUnavailable, match="not in the catalog"):
+        g.set_default("claude-imaginary")
+    g.update_model("claude-opus-5-5", {"enabled": False})
+    with pytest.raises(ModelUnavailable, match="disabled"):
+        g.set_default("claude-opus-5-5")
+    fakes.exists_answer = False
+    with pytest.raises(ModelUnavailable, match="anthropic says there is no model called claude-sonnet-5-5"):
+        g.set_default("claude-sonnet-5-5")
+    fakes.exists_answer = True
+    with pytest.raises(ConfirmNeeded) as warn:
+        g.set_default("claude-fable-5-2")
+    assert any("notably stronger" in w for w in warn.value.details["warnings"])
+    assert any("costs 80 times as much" in w for w in warn.value.details["warnings"])
+    assert g.default() == "claude-haiku-5-5"  # nothing changed without confirming
+    done = g.set_default("claude-fable-5-2", confirm=True)
+    assert done["default"] == "claude-fable-5-2" and done["previous"] == "claude-haiku-5-5"
+    assert g.set_default("claude-haiku-5-5")["warnings"] == []  # cheaper and lighter: no warning
+    with pytest.raises(Conflict, match="is the default model"):
+        g.update_model("claude-haiku-5-5", {"enabled": False})
+    box["s"] = replace(box["s"], anthropic_api_key=Secret(), llm_api_key=Secret())
+    with pytest.raises(ModelUnavailable, match="no API key"):
+        g.set_default("claude-sonnet-5-5")
+
+
+def test_a_model_asked_for_by_name_is_checked_too(gw):
+    g, fakes, _, _ = gw
+    with pytest.raises(ModelUnavailable):
+        g.call(HI, model="claude-imaginary")
+    script(fakes, "claude-opus-5-5", reply("strong answer"))
+    msg = g.call(HI, model="claude-opus-5-5")
+    assert msg.response_metadata["gateway"]["reason"] == "asked for by name"
+    assert any("notably stronger" in w for w in msg.response_metadata["gateway"]["warnings"])
+
+
+def test_catalog_add_update_and_providers(gw):
+    g, _, _, _ = gw
+    with pytest.raises(Invalid, match="input_price is needed"):
+        g.add_model("claude-new", {"output_price": 1})
+    m = g.add_model("claude-new", {"input_price": 1.5, "output_price": 7.5, "tier": 2, "label": "New"})
+    assert m["provider"] == "anthropic" and m["enabled"]
+    assert g.update_model("claude-new", {"input_price": 1.0})["input_price"] == 1.0
+    with pytest.raises(Conflict):
+        g.add_model("claude-new", {"input_price": 1, "output_price": 1})
+    with pytest.raises(Invalid):
+        g.update_model("claude-new", {"tier": 9})
+    (anthropic,) = g.providers_list()
+    assert anthropic["available"] and anthropic["key"] == "set" and len(anthropic["models"]) == 5
+    assert {m["id"] for m in g.models() if m["default"]} == {"claude-haiku-5-5"}
+
+
+def test_cost_per_call_and_the_total(gw):
+    g, fakes, _, _ = gw
+    haiku, sonnet = g.model("claude-haiku-5-5"), g.model("claude-sonnet-5-5")
+    assert g.cost(sonnet, 1_000_000, 1_000_000) == 12.0  # $2 in + $10 out per million
+    assert g.cost(haiku, 1000, 500) == round((1000 * 0.10 + 500 * 0.50) / 1e6, 8)
+    assert g.cost(haiku, 150_000, 1000) == round((150_000 * 0.50 + 1000 * 2.50) / 1e6, 8)  # long prompt prices
+    script(fakes, "claude-haiku-5-5", reply("a", tokens=(1000, 500)), timeout_error(), timeout_error(), timeout_error())
+    script(fakes, "claude-sonnet-5-5", reply("b", tokens=(2000, 100)))
+    g.call(HI, assistant="general")
+    g.call(HI, assistant="calendar")
+    u = g.usage()
+    expected = g.cost(haiku, 1000, 500) + g.cost(sonnet, 2000, 100)
+    assert u["total_cost_usd"] == round(expected, 6) and u["requests"] == 2 and u["calls"] == 5 and u["failed"] == 3
+    by = {x["name"]: x for x in g.usage(by="assistant")["groups"]}
+    assert by["calendar"]["cost"] == round(g.cost(sonnet, 2000, 100), 6) and by["calendar"]["failed"] == 3
+    assert g.usage(since="2999-01-01")["total_cost_usd"] == 0
+    with pytest.raises(Invalid):
+        g.usage(by="colour")
+
+
+def test_keys_never_appear_in_records_logs_or_answers(gw, tmp_path):
+    g, fakes, _, _ = gw
+    leaky = http_error(401, f"invalid x-api-key: {KEY}")
+    script(fakes, "claude-haiku-5-5", leaky)
+    script(fakes, "claude-sonnet-5-5", reply(f"echo {KEY}"))
+    msg = g.call([HumanMessage(f"my key is {KEY}")])
+    stored = json.dumps(g.calls(limit=10)) + json.dumps(g.usage()) + json.dumps(g.providers_list())
+    assert KEY not in stored and "********" in stored
+    assert fakes.made_with[0][1] == KEY  # the key reached the provider client and nowhere else
+    assert msg.content == f"echo {KEY}"  # the raw answer stays inside; assistants mask it (test_assistants)
+    raw = "".join(str(tuple(r)) for r in g.store.conn.execute("SELECT * FROM llm_calls"))
+    assert KEY not in raw
+
+
+def test_langsmith_tracing_is_off():
+    assert os.environ["LANGSMITH_TRACING"] == "false" and os.environ["LANGCHAIN_TRACING_V2"] == "false"
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote tests/test_gateway.py
+
+--- STEP 9: end of part 2 of 3
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 2 OF 3 FINISHED - now run part 3 (M5-instructions-part3-of-3.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 2 OF 3 FINISHED - now run part 3 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M4 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M5-backup-<date> (Step 2).
+
+END OF FILE

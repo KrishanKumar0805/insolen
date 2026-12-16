@@ -1,0 +1,1966 @@
+==============================================================================
+M5-instructions-part1-of-3.txt
+M5 - LLM gateway and first assistants - one gateway for every model call (LangChain + LangGraph), model catalog with prices, checked default model, retries and fallbacks, usage and cost records, four assistants  |  PART 1 OF 3
+==============================================================================
+Upgrades the project from M4 to M5. This part contains: Steps 0-9, 3 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M5-instructions-part1-of-3.txt.
+  2. In VS Code open the repository (on your milestone-5 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M5-instructions-part1-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: check that M4 is in place (this milestone builds on it)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+if (-not ((Test-Path (Join-Path $global:ProjectRoot 'src\assistant\jobs.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\api_jobs.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\uploads.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\feed.py')))) { throw "M4 files are missing. Set up M4 first (or switch to its branch), then run this again." }
+Write-Host "M4 found - OK" -ForegroundColor Green
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: M4 found - OK (green)
+
+--- STEP 2: back up the 11 files this milestone replaces (to your temp folder)
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$dest = Join-Path $env:TEMP ('M5-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+foreach ($f in @('README.md', 'docs/gap-log.md', 'requirements.txt', 'src/assistant/api.py', 'src/assistant/app.py', 'src/assistant/db.py', 'src/assistant/hooks.py', 'src/assistant/jobs.py', 'src/assistant/retention.py', 'src/assistant/services.py', 'src/assistant/settings.py')) { $from = Join-Path $global:ProjectRoot $f; if (Test-Path $from) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item $from $to } }
+Write-Host "Backed up to $dest"
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Backed up to ...\AppData\Local\Temp\M5-backup-<date>
+
+--- STEP 3.1: requirements.txt - CHANGED in M5 (new pinned packages), 56 lines
+#>>>>> BEGIN STEP 3.1 >>>>> copy from the line below
+Write-ProjectFile 'requirements.txt' @'
+# Runtime dependencies, pinned exactly. tzdata = time-zone database (Windows has none built in).
+tzdata==2026.6
+# M3: local HTTP API. fastapi/uvicorn serve it; swagger-ui-bundle holds the docs page files locally.
+fastapi==0.168.1
+uvicorn==0.57.0
+swagger_ui_bundle==1.1.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.22
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+opentelemetry-api==1.46.1
+pydantic==2.14.4
+pydantic_core==2.50.5
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+# M5: LLM gateway and assistants. LangChain (models, tools, messages), LangGraph (assistant loops),
+# langchain-anthropic + anthropic (Claude). LangSmith comes with langchain-core; its tracing is switched off.
+anthropic==2.21.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+distro==1.9.0
+docstring_parser==0.18.0
+httpcore2==2.18.1
+httpcore==1.0.9
+httpx2==2.18.1
+httpx==0.29.0
+jiter==0.19.0
+jsonpatch==1.49
+jsonpointer==3.12
+langchain-anthropic==1.9.1
+langchain-core==1.9.5
+langchain-protocol==0.0.22
+langgraph-checkpoint==4.4.0
+langgraph-prebuilt==1.1.3
+langgraph-sdk==0.4.17
+langgraph==1.3.3
+langsmith==0.17.0
+meteorjson==3.13.0
+ormsgpack==1.13.1
+packaging==26.4
+PyYAML==6.0.5
+requests-toolbelt==1.0.0
+requests==2.34.2
+sniffio==1.3.1
+tenacity==9.2.1
+truststore==0.10.5
+urllib3==2.8.1
+uuid_utils==0.20.0
+websockets==17.4
+xxhash==4.1.0
+zstandard==0.26.0
+'@
+#<<<<< END STEP 3.1 <<<<< copy up to the line above
+You should see:    wrote requirements.txt
+
+--- STEP 3.2: make sure .venv exists and has the pinned packages (M5 adds LangChain, LangGraph and the Anthropic client (34 pinned packages; needs internet once))
+#>>>>> BEGIN STEP 3.2 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code and run again." }
+}
+Invoke-Checked 'Installing / checking pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3.2 <<<<< copy up to the line above
+You should see: download and install lines for langchain-core, langgraph, langchain-anthropic, anthropic and the packages they need (needs internet), then No broken requirements found.
+
+--- STEP 3.5: create your .env if you do not have one (an existing .env is never touched)
+#>>>>> BEGIN STEP 3.5 >>>>> copy from the line below
+$envFile = Join-Path $global:ProjectRoot '.env'
+if (Test-Path $envFile) { Write-Host ".env already exists - left exactly as it is (your keys are kept)" -ForegroundColor Green } else {
+    [IO.File]::WriteAllText($envFile, @'
+# Your local settings and secrets. This file is ignored by git: it is never committed.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@ + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "created .env (empty key slots - fill them in later)" -ForegroundColor Green
+}
+#<<<<< END STEP 3.5 <<<<< copy up to the line above
+You should see: .env already exists - left exactly as it is   OR   created .env (empty key slots)
+
+--- STEP 4.01: src/assistant/api.py - CHANGED in M5 (replaces the old file), 438 lines. adds /v1/memories and the M5 routes
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api.py' @'
+"""Local HTTP API (FastAPI) over the service layer. Rules for clients: docs/api-rules.md.
+
+- /v1/... needs `Authorization: Bearer <api_token>`; /health, / and /docs are open.
+- Every error has the same shape: {"error": {"code", "message", "request_id", "details"}}.
+- Changing or deleting a record needs `If-Match: <version>` (from the record or its ETag header).
+- `Idempotency-Key: <any text>` on a create makes a retried request return the first answer.
+- Request size and rate are limited (settings max_request_bytes, rate_limit_per_minute).
+- Every request is recorded through the observability system with its request id and duration.
+- The interactive docs at /docs are served from local files: nothing is loaded from the internet.
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any, Literal
+
+import swagger_ui_bundle
+from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException
+
+from .observe import OBSERVER
+from .services import ServiceError, Services
+from .settings import Settings
+
+log = logging.getLogger("assistant.api")
+VERSIONS = {"v1": {"status": "current", "sunset": None}}  # see docs/api-rules.md "Versions"
+CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "invalid_input",
+    428: "version_required",
+    429: "rate_limited",
+    503: "not_configured",
+}
+
+
+# ---------------------------------------------------------------------- schemas (create / update / read)
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TaskCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    notes: str = ""
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] = "open"
+    project_id: str | None = None
+
+
+class TaskUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    notes: str | None = None
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] | None = None
+    project_id: str | None = None
+
+
+class Repeat(Strict):
+    freq: Literal["daily", "weekly", "monthly"]
+    interval: int = Field(1, ge=1, le=366)
+    count: int | None = Field(None, ge=1, le=1000)
+    until: AwareDatetime | None = None
+
+
+class EventCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    timezone: str = Field("UTC", description="IANA name, e.g. Europe/London; a series repeats at this local time")
+    location: str = ""
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class EventUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    timezone: str | None = None
+    location: str | None = None
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class NoteCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    body: str = ""
+    tags: list[str] = []
+    project_id: str | None = None
+
+
+class MemoryCreate(Strict):
+    content: str = Field(min_length=3, max_length=500, examples=["Never schedule anything on Fridays"])
+    expires_at: AwareDatetime | None = None
+
+
+class MemoryUpdate(Strict):
+    content: str | None = Field(None, min_length=3, max_length=500)
+    expires_at: AwareDatetime | None = None
+
+
+class NoteUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    body: str | None = None
+    tags: list[str] | None = None
+    project_id: str | None = None
+
+
+class OccurrenceChange(Strict):
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    cancel: bool = False
+
+
+class FileWrite(Strict):
+    content: str
+
+
+class Read(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    version: int
+    created_at: str
+    updated_at: str
+
+
+# ---------------------------------------------------------------------- errors
+def error(
+    request: Request, status: int, code: str, message: str, details: Any = None, headers: Any = None
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    body = {"error": {"code": code, "message": message, "request_id": request_id, "details": details or {}}}
+    return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
+
+
+def install_errors(app: FastAPI) -> None:
+    @app.exception_handler(ServiceError)
+    async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
+        return error(request, exc.status, exc.code, str(exc), exc.details)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        problems = [{"where": ".".join(str(p) for p in e["loc"]), "problem": e["msg"]} for e in exc.errors()]
+        return error(request, 422, "invalid_input", "the request is not valid", {"problems": problems})
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        return error(
+            request, exc.status_code, CODES.get(exc.status_code, "error"), str(exc.detail), headers=exc.headers
+        )
+
+    @app.exception_handler(Exception)
+    async def crash(request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unexpected error in %s %s", request.method, request.url.path)
+        return error(request, 500, "internal_error", "something went wrong; the log has details under this request id")
+
+
+# ---------------------------------------------------------------------- limits + request observability (ASGI)
+class Guard:
+    """Outermost layer: request id, rate limit, size limit, version headers, one observability entry per request."""
+
+    def __init__(self, app: Any, settings: Callable[[], Settings]) -> None:
+        self.app, self.settings = app, settings
+        self.tokens: dict[str, tuple[float, float]] = {}  # client -> (tokens left, last time)
+        self.lock = threading.Lock()
+
+    def allow(self, client: str, per_minute: int) -> float:
+        """Token bucket: up to per_minute at once, refilled steadily. Returns 0 or seconds to wait."""
+        with self.lock:
+            now = time.monotonic()
+            tokens, last = self.tokens.get(client, (per_minute, now))
+            tokens = min(per_minute, tokens + (now - last) * per_minute / 60)
+            if tokens >= 1:
+                self.tokens[client] = (tokens - 1, now)
+                return 0.0
+            self.tokens[client] = (tokens, now)
+            return (1 - tokens) * 60 / per_minute
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        s, t0, request_id = self.settings(), time.perf_counter(), uuid.uuid4().hex[:16]
+        scope.setdefault("state", {})["request_id"] = request_id
+        path, status = scope["path"], [500]
+        version = VERSIONS.get(path.strip("/").split("/")[0])
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                status[0] = message["status"]
+                extra = [(b"x-request-id", request_id.encode())]
+                if version and version["status"] == "deprecated":
+                    extra += [(b"deprecation", b"true"), (b"sunset", str(version["sunset"]).encode())]
+                message["headers"] = [*message.get("headers", []), *extra]
+            await send(message)
+
+        async def reject(code: int, message: str, headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(
+                {"error": {"code": CODES[code], "message": message, "request_id": request_id, "details": {}}}
+            ).encode()
+            head = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+            head += [(k.encode(), v.encode()) for k, v in (headers or {}).items()]
+            await send_with_headers({"type": "http.response.start", "status": code, "headers": head})
+            await send({"type": "http.response.body", "body": body})
+
+        received = 0
+
+        async def counted_receive() -> Any:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > s.max_request_bytes:
+                raise HTTPException(413, f"request body is larger than {s.max_request_bytes} bytes")
+            return message
+
+        try:
+            length = dict(scope["headers"]).get(b"content-length", b"0")
+            wait = self.allow((scope.get("client") or ("local",))[0], s.rate_limit_per_minute) if version else 0
+            if wait:
+                await reject(
+                    429,
+                    f"more than {s.rate_limit_per_minute} requests per minute; wait and retry",
+                    {"retry-after": str(int(wait) + 1)},
+                )
+            elif not length.isdigit() or int(length) > s.max_request_bytes:
+                await reject(413, f"request body is larger than {s.max_request_bytes} bytes")
+            else:
+                await self.app(scope, counted_receive, send_with_headers)
+        finally:
+            OBSERVER.record(
+                "http.request",
+                status="ok" if status[0] < 500 else "error",
+                duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+                request_id=request_id,
+                method=scope["method"],
+                path=path,
+                http_status=status[0],
+            )
+
+
+# ---------------------------------------------------------------------- app
+def create_app(services: Services, settings: Callable[[], Settings], background: Any = None) -> Any:
+    """background = the M4 job system (jobs, uploads, feed); without it only the M3 routes exist."""
+    app = FastAPI(
+        title="Local Desktop Assistant API",
+        version="1",
+        docs_url=None,
+        redoc_url=None,
+        description="Local API of the assistant. Click Authorize and paste your API token (ASSISTANT_API_TOKEN).",
+    )
+    install_errors(app)
+    bearer = HTTPBearer(auto_error=False)
+    lock = threading.RLock()  # one change at a time: keeps read-check-write and retried requests safe
+
+    def token(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        expected = settings().api_token.value
+        if not expected:
+            raise HTTPException(503, "no API token is set on this machine: put ASSISTANT_API_TOKEN=... in .env")
+        # ?token= is accepted too: a browser page cannot add headers to a live feed (EventSource)
+        supplied = creds.credentials if creds else request.query_params.get("token")
+        if supplied is None or not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(401, "missing or wrong API token", headers={"WWW-Authenticate": "Bearer"})
+
+    def version_of(if_match: str | None) -> int:
+        text = (if_match or "").strip().removeprefix("W/").strip('"')
+        if not text.isdigit():
+            raise HTTPException(428, "send If-Match: <version> with the version you last read (see the ETag header)")
+        return int(text)
+
+    def reply(data: Any, status: int = 200) -> JSONResponse:
+        headers = {"ETag": f'"{data["version"]}"'} if isinstance(data, dict) and "version" in data else None
+        return JSONResponse(jsonable_encoder(data), status_code=status, headers=headers)
+
+    def once(request: Request, key: str | None, body: Any, run: Callable[[], Any]) -> JSONResponse:
+        """Same Idempotency-Key + same request = the first answer again, without doing it twice."""
+        with lock:
+            if not key:
+                return reply(run(), 201)
+            fingerprint = hashlib.sha256(
+                json.dumps([request.method, request.url.path, jsonable_encoder(body)], sort_keys=True).encode()
+            ).hexdigest()
+            seen = services.store.remembered(key)
+            if seen is not None:
+                if seen["fingerprint"] != fingerprint:
+                    raise HTTPException(422, "this Idempotency-Key was already used for a different request")
+                response = reply(json.loads(seen["body"]), seen["status"])
+                response.headers["Idempotent-Replayed"] = "true"
+                return response
+            response = reply(run(), 201)
+            services.store.remember(key, fingerprint, 201, response.body.decode())
+            return response
+
+    @app.get("/health", include_in_schema=False)
+    @app.get("/", include_in_schema=False)
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.mount("/docs-static", StaticFiles(directory=swagger_ui_bundle.swagger_ui_path), name="docs-static")
+
+    @app.get("/docs", include_in_schema=False)
+    def docs() -> Any:
+        return get_swagger_ui_html(
+            openapi_url="/openapi.json",
+            title="Local Desktop Assistant API",
+            swagger_js_url="/docs-static/swagger-ui-bundle.js",
+            swagger_css_url="/docs-static/swagger-ui.css",
+            swagger_favicon_url="/docs-static/favicon-32x32.png",
+        )
+
+    v1 = APIRouter(prefix="/v1", dependencies=[Depends(token)])
+
+    @v1.get("", tags=["api"])
+    def about() -> dict[str, Any]:
+        return {"version": "v1", **VERSIONS["v1"], "versions": VERSIONS}
+
+    def records(kind: str, path: str, create: type[BaseModel], update: type[BaseModel]) -> None:
+        tag = [path]
+
+        @v1.get(f"/{path}", tags=tag, operation_id=f"list_{path}", response_model=list[Read])
+        def list_all(project_id: str | None = None, status: str | None = None) -> Any:
+            with lock:
+                return services.list(kind, project_id=project_id, **({"status": status} if status else {}))
+
+        @v1.post(f"/{path}", tags=tag, operation_id=f"create_{path}", status_code=201, response_model=Read)
+        def add(body: create, request: Request, idempotency_key: str | None = Header(None)) -> Any:
+            return once(
+                request, idempotency_key, body, lambda: services.create(kind, body.model_dump(exclude_unset=True))
+            )
+
+        @v1.get(f"/{path}/{{record_id}}", tags=tag, operation_id=f"get_{path}", response_model=Read)
+        def one(record_id: str) -> Any:
+            with lock:
+                return reply(services.get(kind, record_id))
+
+        @v1.patch(f"/{path}/{{record_id}}", tags=tag, operation_id=f"update_{path}", response_model=Read)
+        def change(record_id: str, body: update, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return reply(
+                    services.update(kind, record_id, version_of(if_match), body.model_dump(exclude_unset=True))
+                )
+
+        @v1.delete(f"/{path}/{{record_id}}", tags=tag, operation_id=f"delete_{path}")
+        def remove(record_id: str, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return {"moved_to_trash": True, "affected": services.delete(kind, record_id, version_of(if_match))}
+
+        @v1.get(f"/{path}/{{record_id}}/history", tags=tag, operation_id=f"history_{path}")
+        def history(record_id: str) -> Any:
+            with lock:
+                return services.history(kind, record_id)
+
+        @v1.post(f"/{path}/{{record_id}}/restore/{{version}}", tags=tag, operation_id=f"restore_{path}")
+        def restore(record_id: str, version: int) -> Any:
+            with lock:
+                return reply(services.restore_version(kind, record_id, version))
+
+    records("task", "tasks", TaskCreate, TaskUpdate)
+    records("event", "events", EventCreate, EventUpdate)
+    records("note", "notes", NoteCreate, NoteUpdate)
+    records("memory", "memories", MemoryCreate, MemoryUpdate)  # M5: what the assistants remember about you
+
+    @v1.get("/calendar", tags=["events"])
+    def calendar(start: AwareDatetime, end: AwareDatetime) -> Any:
+        """Every occurrence between start and end: repeating events expanded, exceptions applied."""
+        with lock:
+            found, hit = services.agenda_cached(start, end)
+        return JSONResponse(jsonable_encoder(found), headers={"X-Cache": "hit" if hit else "miss"})
+
+    @v1.put("/events/{event_id}/occurrences/{occurrence}", tags=["events"])
+    def occurrence(event_id: str, occurrence: str, body: OccurrenceChange, if_match: str | None = Header(None)) -> Any:
+        """Move or cancel ONE occurrence (its original start, from /v1/calendar) of a repeating event."""
+        with lock:
+            return reply(
+                services.change_occurrence(
+                    event_id, occurrence, version_of(if_match), body.start_at, body.end_at, body.cancel
+                )
+            )
+
+    @v1.get("/search", tags=["search"])
+    def search(q: str) -> Any:
+        with lock:
+            return services.search(q)
+
+    @v1.get("/workspaces", tags=["files"])
+    def workspaces() -> Any:
+        return services.workspaces()
+
+    @v1.get("/files/{workspace}", tags=["files"])
+    def read(workspace: str, path: str = "") -> Any:
+        """A folder gives its listing; a file gives its text."""
+        target = services._path(workspace, path)
+        if target.is_dir():
+            return {"folder": path, "items": services.list_files(workspace, path)}
+        return {"file": path, "content": services.read_file(workspace, path)}
+
+    @v1.put("/files/{workspace}", tags=["files"])
+    def write(workspace: str, path: str, body: FileWrite) -> Any:
+        return services.write_file(workspace, path, body.content)
+
+    @v1.delete("/files/{workspace}", tags=["files"])
+    def delete_file(workspace: str, path: str) -> Any:
+        services.delete_file(workspace, path)
+        return {"deleted": path}
+
+    if background is not None:
+        from .api_jobs import install
+
+        install(app, v1, background, settings)
+        if background.assistants is not None:  # M5
+            from .api_llm import install as install_llm
+
+            install_llm(app, v1, background, settings)
+    app.include_router(v1)
+
+    @app.api_route("/{rest:path}", methods=["GET"], include_in_schema=False)
+    def anything(rest: str) -> Any:
+        if re.match(r"v\d+(/|$)", rest):
+            raise HTTPException(404, f"no such API address: /{rest}")
+        return {"status": "ok"}  # the baseline answered every GET like this; kept for earlier callers
+
+    return Guard(app, settings)
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api.py
+
+--- STEP 4.02: src/assistant/gateway.py - NEW, 651 lines. the LLM gateway: catalog, checks, retries, fallbacks, exhausted error, records, cost
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/gateway.py' @'
+"""LLM gateway (M5): the ONE way any model is called. Rules also in docs/llm-rules.md.
+
+- Keys come only from .env / environment variables (settings), are passed straight to the provider
+  client, and are masked everywhere else: logs, observability, stored inputs/outputs, errors, responses.
+- The model catalog (table llm_models) lists every model with its provider, prices per million tokens and
+  strength tier; models can be added, changed and disabled. One default model is used unless a request or
+  an assistant names another.
+- A model is checked before it becomes the default or is used by name: stopped if unknown, disabled, its
+  provider is not installed, no key is set, or the provider says the model does not exist; warned (and
+  asked to confirm) if it is notably stronger or more expensive than the current default.
+- Each call: the chosen model, then the models in llm_fallbacks, in that order (another provider too).
+  Failures are classified (timeout, rate_limit, ...); llm_retry_on decides which are retried on the same
+  model (llm_retries times, waiting llm_retry_wait_seconds, doubling), llm_fallback_on which move on to
+  the next model. When nothing is left: one clear "exhausted" error listing every try.
+- Every try (ok, failed or skipped) is stored with its input, output, tokens, cost, time and why that
+  model was used; /v1/llm/usage adds them up.
+"""
+
+import os
+
+# Nothing may leave the machine except the model calls themselves: LangSmith tracing stays off.
+os.environ["LANGSMITH_TRACING"] = "false"
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import time  # noqa: E402
+import uuid  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+from typing import Any  # noqa: E402
+
+from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
+from langchain_core.messages import AIMessage, BaseMessage  # noqa: E402
+from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
+from langchain_core.utils.function_calling import convert_to_openai_tool  # noqa: E402
+from pydantic import ConfigDict  # noqa: E402
+
+from . import db  # noqa: E402
+from .observe import OBSERVER  # noqa: E402
+from .redact import add_secret, redact  # noqa: E402
+from .services import Conflict, Invalid, NotFound, ServiceError  # noqa: E402
+from .settings import Settings  # noqa: E402
+from .store import Store  # noqa: E402
+
+log = logging.getLogger(__name__)
+FIELDS = (
+    "provider",
+    "label",
+    "input_price",
+    "output_price",
+    "long_threshold",
+    "long_input_price",
+    "long_output_price",
+    "tier",
+    "enabled",
+    "notes",
+)
+
+
+class ConfirmNeeded(ServiceError):
+    status, code = 409, "confirm_needed"
+
+
+class ModelUnavailable(ServiceError):
+    status, code = 422, "model_unavailable"
+
+
+class CallFailed(ServiceError):
+    status, code = 502, "llm_failed"
+
+
+class Exhausted(ServiceError):
+    status, code = 503, "llm_exhausted"
+
+
+class Failure(Exception):
+    """A failure the gateway itself detects (for example an empty answer)."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# ---------------------------------------------------------------------- providers
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    package: str  # the LangChain integration it needs
+    keys: tuple[str, ...]  # settings holding its key, first one set wins
+    make: Callable[[str, str, Settings], BaseChatModel]
+    exists: Callable[[str, str], bool | None] | None = None  # asks the provider (free); None = could not tell
+
+
+def _anthropic(model: str, key: str, s: Settings) -> BaseChatModel:
+    from langchain_anthropic import ChatAnthropic
+
+    return ChatAnthropic(
+        model=model, api_key=key, max_tokens=s.llm_max_tokens, timeout=s.llm_timeout_seconds, max_retries=0
+    )  # retries are the gateway's job, so they are counted and recorded
+
+
+def _anthropic_exists(model: str, key: str) -> bool | None:
+    import anthropic
+
+    try:
+        anthropic.Anthropic(api_key=key, timeout=10, max_retries=0).models.retrieve(model)  # free, no tokens
+        return True
+    except anthropic.NotFoundError:
+        return False
+    except Exception:  # noqa: BLE001 - offline, key problem, ...: the check could not be done
+        return None
+
+
+def _openai(model: str, key: str, s: Settings) -> BaseChatModel:
+    from langchain_openai import ChatOpenAI  # optional: pip install langchain-openai
+
+    return ChatOpenAI(
+        model=model, api_key=key, max_tokens=s.llm_max_tokens, timeout=s.llm_timeout_seconds, max_retries=0
+    )
+
+
+PROVIDERS = {
+    "anthropic": Provider(
+        "anthropic", "langchain_anthropic", ("anthropic_api_key", "llm_api_key"), _anthropic, _anthropic_exists
+    ),
+    "openai": Provider("openai", "langchain_openai", ("openai_api_key",), _openai),
+}
+
+
+def classify(exc: BaseException) -> tuple[str, str]:
+    """(kind of failure, readable message). Works for Anthropic, OpenAI and plain Python errors."""
+    if isinstance(exc, Failure):
+        return exc.kind, str(exc)
+    name, status = type(exc).__name__, getattr(exc, "status_code", None)
+    text = redact(str(exc))[:300] or name
+    low = text.lower()
+    if "timeout" in name.lower() or isinstance(exc, TimeoutError) or status in (408, 504):
+        return "timeout", text
+    if "credit balance" in low or "billing" in low or "spend limit" in low or status == 402:
+        return "credit", text
+    if status == 429:
+        return "rate_limit", text
+    if status == 529 or "overloaded" in low:
+        return "overloaded", text
+    if status in (401, 403):
+        return "auth", text
+    if status == 404:
+        return "not_found", text
+    if isinstance(status, int) and status >= 500:
+        return "server_error", text
+    if isinstance(status, int) and status >= 400:
+        return "bad_request", text
+    if "connection" in name.lower() or isinstance(exc, ConnectionError | OSError):
+        return "connection", text
+    return "unexpected", f"{name}: {text}"
+
+
+def _retry_after(exc: BaseException) -> float:
+    try:
+        return min(float(exc.response.headers.get("retry-after", 0)), 60.0)  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _dump(messages: list[BaseMessage]) -> str:
+    out = []
+    for m in messages:
+        item = {"role": m.type, "content": m.content}
+        if getattr(m, "tool_calls", None):
+            item["tool_calls"] = [{"name": c["name"], "args": c["args"]} for c in m.tool_calls]
+        out.append(item)
+    return redact(json.dumps(out, ensure_ascii=False, default=str))
+
+
+def text_of(message: BaseMessage) -> str:
+    """The plain text of a message (Claude may answer with a list of content blocks)."""
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(b.get("text", "") for b in message.content if isinstance(b, dict) and b.get("type") == "text")
+
+
+# ---------------------------------------------------------------------- the gateway
+class Gateway:
+    def __init__(
+        self,
+        store: Store,
+        settings: Callable[[], Settings],
+        feed: Any = None,
+        providers: dict[str, Provider] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.store, self.settings, self.feed, self.sleep = store, settings, feed, sleep
+        self.providers = PROVIDERS if providers is None else providers
+        self._clients: dict[tuple[Any, ...], BaseChatModel] = {}
+
+    def _rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self.store._lock:
+            return [dict(r) for r in self.store.conn.execute(sql, args).fetchall()]
+
+    def _write(self, sql: str, args: tuple[Any, ...] = ()) -> None:
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(sql, args)
+
+    # ------------------------------------------------------------------ providers and catalog
+    def key(self, provider: str) -> str:
+        s, p = self.settings(), self.providers.get(provider)
+        value = next((getattr(s, k).value for k in (p.keys if p else ()) if getattr(s, k).value), "")
+        add_secret(value)
+        return value
+
+    def provider_status(self, name: str) -> tuple[bool, str]:
+        p = self.providers.get(name)
+        if p is None:
+            return False, f"unknown provider {name!r}; known: {', '.join(self.providers)}"
+        if p.package and importlib.util.find_spec(p.package) is None:
+            return False, f"the {p.package.replace('_', '-')} package is not installed"
+        if not self.key(name):
+            return False, f"no API key: put {p.keys[0].upper()} (or ASSISTANT_{p.keys[0].upper()}) in .env"
+        return True, "ready"
+
+    def providers_list(self) -> list[dict[str, Any]]:
+        models = self.models()
+        out = []
+        for name in self.providers:
+            ok, why = self.provider_status(name)
+            out.append(
+                {
+                    "name": name,
+                    "available": ok,
+                    "status": why,
+                    "key": "set" if self.key(name) else "missing",
+                    "models": [m for m in models if m["provider"] == name],
+                }
+            )
+        return out
+
+    def models(self) -> list[dict[str, Any]]:
+        default = self.default()
+        rows = self._rows("SELECT * FROM llm_models ORDER BY provider, tier, id")
+        return [{**r, "enabled": bool(r["enabled"]), "default": r["id"] == default} for r in rows]
+
+    def model(self, model_id: str) -> dict[str, Any]:
+        rows = self._rows("SELECT * FROM llm_models WHERE id = ?", (model_id,))
+        if not rows:
+            known = ", ".join(r["id"] for r in self._rows("SELECT id FROM llm_models ORDER BY id"))
+            raise NotFound(f"model {model_id!r} is not in the catalog; known: {known}")
+        return {**rows[0], "enabled": bool(rows[0]["enabled"])}
+
+    def _validate(self, values: dict[str, Any]) -> dict[str, Any]:
+        unknown = set(values) - set(FIELDS)
+        if unknown:
+            raise Invalid(f"unknown fields: {', '.join(sorted(unknown))}; allowed: {', '.join(FIELDS)}")
+        for name in ("input_price", "output_price", "long_input_price", "long_output_price"):
+            if values.get(name) is not None and (not isinstance(values[name], int | float) or values[name] < 0):
+                raise Invalid(f"{name} must be a number of US dollars per million tokens, 0 or more")
+        if "tier" in values and values["tier"] not in (1, 2, 3, 4, 5):
+            raise Invalid("tier must be 1 (light) to 5 (strongest)")
+        if "provider" in values and values["provider"] not in self.providers:
+            raise Invalid(f"unknown provider {values['provider']!r}; known: {', '.join(self.providers)}")
+        if "enabled" in values:
+            values["enabled"] = int(bool(values["enabled"]))
+        return values
+
+    def add_model(self, model_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        if not model_id or len(model_id) > 100 or any(c.isspace() for c in model_id):
+            raise Invalid("give the provider's model name, e.g. claude-sonnet-5-5")
+        if self._rows("SELECT id FROM llm_models WHERE id = ?", (model_id,)):
+            raise Conflict(f"model {model_id!r} is already in the catalog; change it with PATCH")
+        values = self._validate({"provider": "anthropic", "label": model_id, "tier": 2, "enabled": 1, **values})
+        for need in ("input_price", "output_price"):
+            if need not in values:
+                raise Invalid(f"{need} is needed (US dollars per million tokens) so that cost can be worked out")
+        cols = ["id", *values, "updated_at"]
+        self._write(
+            f"INSERT INTO llm_models ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            (model_id, *values.values(), _now()),
+        )
+        return self.model(model_id)
+
+    def update_model(self, model_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        self.model(model_id)
+        changes = self._validate(dict(changes))
+        if changes.get("enabled") == 0 and model_id == self.default():
+            raise Conflict(f"{model_id} is the default model: choose another default first (PUT /v1/llm/default)")
+        if changes:
+            sets = ", ".join(f"{k} = ?" for k in changes)
+            self._write(
+                f"UPDATE llm_models SET {sets}, updated_at = ? WHERE id = ?", (*changes.values(), _now(), model_id)
+            )
+        return self.model(model_id)
+
+    # ------------------------------------------------------------------ the default model and checks
+    def default(self) -> str:
+        return self._rows("SELECT value FROM llm_state WHERE key = 'default_model'")[0]["value"]
+
+    def usable(self, model_id: str) -> tuple[dict[str, Any] | None, str]:
+        """(catalog row, "") when the model can be called now, else (row or None, why not)."""
+        try:
+            row = self.model(model_id)
+        except NotFound as exc:
+            return None, str(exc)
+        if not row["enabled"]:
+            return row, f"{model_id} is disabled in the catalog"
+        ok, why = self.provider_status(row["provider"])
+        return (row, "") if ok else (row, f"{model_id}: {why}")
+
+    def check(self, model_id: str, against: str | None = None, probe: bool = True) -> dict[str, Any]:
+        """Problems stop the change; warnings need a confirmation."""
+        row, why = self.usable(model_id)
+        problems, warnings = ([why] if why else []), []
+        if row and not problems and probe and (p := self.providers[row["provider"]]).exists:
+            found = p.exists(model_id, self.key(row["provider"]))
+            if found is False:
+                problems.append(f"{row['provider']} says there is no model called {model_id}")
+            elif found is None:
+                warnings.append(
+                    f"could not confirm {model_id} with {row['provider']} (no connection, or the key was not accepted)"
+                )
+        against = against or self.default()
+        if row and not problems and against != model_id:
+            try:
+                cur = self.model(against)
+            except NotFound:
+                cur = None
+            if cur:
+                if row["tier"] > cur["tier"]:
+                    warnings.append(
+                        f"{model_id} is notably stronger than {against} (tier {row['tier']} vs "
+                        f"{cur['tier']}); answers may be slower and cost more"
+                    )
+                old, new = cur["input_price"] + cur["output_price"], row["input_price"] + row["output_price"]
+                if new >= 2 * old and new > 0:
+                    times = f"{new / old:.0f} times" if old else "much more than"
+                    warnings.append(
+                        f"{model_id} costs {times} as much as {against} per token "
+                        f"(${row['input_price']}/${row['output_price']} vs "
+                        f"${cur['input_price']}/${cur['output_price']} per million in/out)"
+                    )
+        return {
+            "model": model_id,
+            "ok": not problems,
+            "problems": problems,
+            "warnings": warnings,
+            "compared_with": against,
+        }
+
+    def set_default(self, model_id: str, confirm: bool = False) -> dict[str, Any]:
+        old = self.default()
+        result = self.check(model_id, against=old)
+        if not result["ok"]:
+            raise ModelUnavailable("the default model was NOT changed: " + "; ".join(result["problems"]), result)
+        if result["warnings"] and not confirm:
+            raise ConfirmNeeded(
+                "the default model was NOT changed yet: "
+                + "; ".join(result["warnings"])
+                + ". Send the same request with confirm: true to change it anyway.",
+                result,
+            )
+        self._write("UPDATE llm_state SET value = ? WHERE key = 'default_model'", (model_id,))
+        OBSERVER.record("llm.default_changed", old=old, new=model_id, warnings=len(result["warnings"]))
+        log.info("default model changed from %s to %s", old, model_id)
+        return {**result, "default": model_id, "previous": old}
+
+    # ------------------------------------------------------------------ cost
+    @staticmethod
+    def cost(row: dict[str, Any], input_tokens: int, output_tokens: int) -> float:
+        """US dollars. Long prompts use the long-prompt prices where the catalog has them (Haiku 5.5)."""
+        long = row.get("long_threshold") and input_tokens > row["long_threshold"]
+        inp = row["long_input_price"] if long and row.get("long_input_price") is not None else row["input_price"]
+        out = row["long_output_price"] if long and row.get("long_output_price") is not None else row["output_price"]
+        return round((input_tokens * inp + output_tokens * out) / 1_000_000, 8)
+
+    # ------------------------------------------------------------------ calling
+    def _client(self, row: dict[str, Any]) -> BaseChatModel:
+        s, key = self.settings(), self.key(row["provider"])
+        ident = (row["id"], row["provider"], hash(key), s.llm_max_tokens, s.llm_timeout_seconds)
+        if ident not in self._clients:
+            self._clients[ident] = self.providers[row["provider"]].make(row["id"], key, s)
+        return self._clients[ident]
+
+    def _record(self, **c: Any) -> dict[str, Any]:
+        c = {
+            "id": uuid.uuid4().hex,
+            "created_at": _now(),
+            "error_kind": None,
+            "error": None,
+            "output": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost": 0.0,
+            "latency_ms": 0.0,
+            **c,
+        }
+        cols = list(c)
+        self._write(
+            f"INSERT INTO llm_calls ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", tuple(c.values())
+        )
+        short = {
+            k: c[k]
+            for k in ("request_id", "attempt", "model", "error_kind", "input_tokens", "output_tokens", "assistant")
+        }
+        OBSERVER.record(
+            "llm.call",
+            status="ok" if c["status"] == "ok" else "error",
+            duration_ms=c["latency_ms"],
+            cost_usd=c["cost"],
+            result=c["status"],
+            **short,
+        )
+        if self.feed:
+            self.feed.publish("llm", result=c["status"], cost=c["cost"], **short)
+        return c
+
+    def call(
+        self,
+        messages: list[BaseMessage],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
+        assistant: str | None = None,
+        conversation_id: str | None = None,
+        turn_id: str | None = None,
+        prompt_version: int | None = None,
+    ) -> AIMessage:
+        s = self.settings()
+        request_id, warnings = uuid.uuid4().hex, []
+        if model:  # a model asked for by name is checked like a new default
+            checked = self.check(model, probe=False)
+            if not checked["ok"]:
+                raise ModelUnavailable("; ".join(checked["problems"]), checked)
+            warnings = checked["warnings"]
+        first = model or self.default()
+        chain = [(first, "asked for by name" if model else "the default model")]
+        chain += [(m, f"fallback {i} after {first}") for i, m in enumerate(s.llm_fallbacks, 1) if m != first]
+        base = {
+            "request_id": request_id,
+            "turn_id": turn_id,
+            "assistant": assistant,
+            "conversation_id": conversation_id,
+            "prompt_version": prompt_version,
+            "input": _dump(messages),
+        }
+        tried, attempt = [], 0
+        for model_id, reason in chain:
+            row, why = self.usable(model_id)
+            if why:
+                attempt += 1
+                self._record(
+                    **base,
+                    attempt=attempt,
+                    model=model_id,
+                    provider=row["provider"] if row else "?",
+                    reason=reason,
+                    status="skipped",
+                    error_kind="unavailable",
+                    error=why,
+                )
+                tried.append(f"{model_id}: skipped ({why})")
+                continue
+            llm = self._client(row)
+            if tools:
+                llm = llm.bind_tools(tools)
+            failures = []
+            for retry in range(s.llm_retries + 1):
+                attempt += 1
+                t0 = time.perf_counter()
+                try:
+                    msg = llm.invoke(messages)
+                    if not text_of(msg).strip() and not getattr(msg, "tool_calls", None):
+                        raise Failure("bad_output", "the model returned an empty answer")
+                except Exception as exc:  # noqa: BLE001 - every failure is classified and recorded
+                    kind, text = classify(exc)
+                    ms = round((time.perf_counter() - t0) * 1000, 3)
+                    self._record(
+                        **base,
+                        attempt=attempt,
+                        model=model_id,
+                        provider=row["provider"],
+                        reason=reason if retry == 0 else f"retry {retry} ({failures[-1]})",
+                        status="error",
+                        error_kind=kind,
+                        error=text,
+                        latency_ms=ms,
+                    )
+                    failures.append(kind)
+                    if kind in s.llm_retry_on and retry < s.llm_retries:
+                        self.sleep(max(s.llm_retry_wait_seconds * 2**retry, _retry_after(exc)))
+                        continue
+                    tried.append(f"{model_id}: {', '.join(failures)}")
+                    if kind in s.llm_fallback_on:
+                        break
+                    raise CallFailed(
+                        f"{model_id} failed ({kind}): {text}. A {kind} failure is not passed to another "
+                        "model (setting llm_fallback_on).",
+                        {"request_id": request_id, "tried": tried},
+                    ) from None
+                else:
+                    usage = msg.usage_metadata or {}
+                    tin, tout = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+                    rec = self._record(
+                        **base,
+                        attempt=attempt,
+                        model=model_id,
+                        provider=row["provider"],
+                        reason=reason if retry == 0 else f"retry {retry} ({failures[-1]})",
+                        status="ok",
+                        output=redact(
+                            json.dumps(
+                                {
+                                    "text": text_of(msg),
+                                    "tool_calls": [{"name": c["name"], "args": c["args"]} for c in msg.tool_calls],
+                                },
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                        input_tokens=tin,
+                        output_tokens=tout,
+                        cost=self.cost(row, tin, tout),
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                    )
+                    msg.response_metadata["gateway"] = {
+                        "request_id": request_id,
+                        "model": model_id,
+                        "reason": reason,
+                        "attempts": attempt,
+                        "cost": rec["cost"],
+                        "warnings": warnings,
+                    }
+                    return msg
+        OBSERVER.record("llm.exhausted", status="error", request_id=request_id, tried=len(tried))
+        raise Exhausted(
+            "every model and retry was used up, nothing answered. Tried: " + "; ".join(tried) + ". "
+            "Check your connection, key and credit, or add models to llm_fallbacks.",
+            {"request_id": request_id, "tried": tried},
+        )
+
+    # ------------------------------------------------------------------ reading the records
+    def calls(self, request_id: str | None = None, turn_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        where, args = [], []
+        for name, value in (("request_id", request_id), ("turn_id", turn_id)):
+            if value:
+                where.append(f"{name} = ?")
+                args.append(value)
+        sql = "SELECT * FROM llm_calls" + (" WHERE " + " AND ".join(where) if where else "")
+        rows = self._rows(sql + " ORDER BY created_at DESC, attempt DESC LIMIT ?", (*args, limit))
+        for r in rows:
+            r["input"] = json.loads(r["input"])
+            r["output"] = json.loads(r["output"]) if r["output"] else None
+        return rows
+
+    def request(self, request_id: str) -> dict[str, Any]:
+        """Which model answered a request and why, with every try before it (stretch)."""
+        tries = sorted(self.calls(request_id=request_id, limit=100), key=lambda r: r["attempt"])
+        if not tries:
+            raise NotFound(f"no model request {request_id}")
+        ok = [t for t in tries if t["status"] == "ok"]
+        handled = f"{ok[0]['model']} ({ok[0]['reason']})" if ok else "nobody: every try failed"
+        return {
+            "request_id": request_id,
+            "handled_by": handled,
+            "cost": round(sum(t["cost"] for t in tries), 8),
+            "tries": [
+                {
+                    k: t[k]
+                    for k in (
+                        "attempt",
+                        "model",
+                        "reason",
+                        "status",
+                        "error_kind",
+                        "error",
+                        "input_tokens",
+                        "output_tokens",
+                        "cost",
+                        "latency_ms",
+                    )
+                }
+                for t in tries
+            ],
+        }
+
+    def usage(self, since: str | None = None, until: str | None = None, by: str = "model") -> dict[str, Any]:
+        groups = {
+            "model": "model",
+            "assistant": "COALESCE(assistant, '-')",
+            "day": "substr(created_at, 1, 10)",
+            "provider": "provider",
+            "status": "status",
+            "prompt": "COALESCE(assistant, '-') || ' v' || COALESCE(prompt_version, 0)",
+        }
+        if by not in groups:
+            raise Invalid(f"by must be one of: {', '.join(groups)}")
+        where, args = "created_at >= ? AND created_at < ?", (since or "0000", until or "9999")
+        sums = (
+            "COUNT(*) AS calls, SUM(status = 'error') AS failed, SUM(status = 'skipped') AS skipped, "
+            "SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, ROUND(SUM(cost), 6) AS cost"
+        )
+        total = self._rows(f"SELECT COUNT(DISTINCT request_id) AS requests, {sums} FROM llm_calls WHERE {where}", args)[
+            0
+        ]
+        rows = self._rows(
+            f"SELECT {groups[by]} AS name, {sums} FROM llm_calls WHERE {where} GROUP BY name ORDER BY cost DESC, name",
+            args,
+        )
+        top = self._rows(
+            f"SELECT request_id, MAX(assistant) AS assistant, GROUP_CONCAT(DISTINCT model) AS models, "
+            f"SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "
+            f"ROUND(SUM(cost), 6) AS cost, COUNT(*) AS tries FROM llm_calls WHERE {where} "
+            "GROUP BY request_id ORDER BY SUM(cost) DESC LIMIT 5",
+            args,
+        )
+        total = {k: (v or 0) for k, v in total.items()}
+        return {
+            "total_cost_usd": total.pop("cost"),
+            **total,
+            "by": by,
+            "groups": rows,
+            "most_expensive_requests": top,
+            "note": "cost = tokens x catalog price; most of a long chat's cost is input: the history sent each time",
+        }
+
+
+class GatewayChatModel(BaseChatModel):
+    """A LangChain chat model whose every call goes through the Gateway (so agents can use it as any model)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    gateway: Any
+    use_model: str | None = None
+    context: dict[str, Any] = {}
+    tools: list[dict[str, Any]] = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "local-assistant-gateway"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "GatewayChatModel":
+        return self.model_copy(update={"tools": [convert_to_openai_tool(t) for t in tools]})
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
+    ) -> ChatResult:
+        msg = self.gateway.call(messages, self.tools, model=self.use_model, **self.context)
+        return ChatResult(generations=[ChatGeneration(message=msg)])
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote src/assistant/gateway.py
+
+--- STEP 4.03: src/assistant/jobs.py - CHANGED in M5 (replaces the old file), 683 lines. adds the assistant job kind: tried once, never re-run after a crash; keeps error codes
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/jobs.py' @'
+"""Background work: a job queue in SQLite, a work limiter, and schedules (reminders, daily briefing).
+
+Rules (also in docs/jobs-rules.md):
+- Jobs live in the database, so they survive restarts. A job that was running when the app stopped
+  runs again at the next start (that interrupted try does not count as a failure).
+- The most urgent ready job runs first (priority 0 = most urgent ... 9). At most `max_background_jobs`
+  run at once, in their own threads with their own database connection, so a burst of background
+  work never takes the threads or locks that answer the user's requests.
+- A failed job is retried after job_retry_seconds, then twice as long each time (max 1 hour). After
+  job_max_attempts tries it is marked dead: kept with every error, shown on the progress feed, sent to
+  the hook script, and retryable by hand. It never disappears silently.
+- Schedules repeat at the same local time (recurrence.py); timezone "local" follows the user's
+  current `timezone` setting, so a 07:00 briefing stays at 07:00 where the user is.
+- Runs missed while the app was off follow the rule of their kind: reminders run late (marked late),
+  alerts are dropped when more than 15 minutes late (with the reason kept), briefings and clean-ups
+  are merged into one run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from datetime import time as clock_time
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import db, recurrence, retention
+from .feed import Feed
+from .observe import OBSERVER
+from .redact import redact
+from .services import Conflict, Invalid, NotFound, Services
+from .settings import Settings
+from .store import Store
+
+log = logging.getLogger(__name__)
+ON_TIME = timedelta(minutes=1)  # later than this counts as "late"
+DROP_AFTER = timedelta(minutes=15)  # "drop" kinds still run when at most this late
+MAX_WAIT = 3600  # longest wait between retries, in seconds
+CATCH_UP = 50  # "late" kinds: at most this many missed runs are caught up
+
+
+@dataclass(frozen=True)
+class Kind:
+    missed: str  # what happens to runs missed while the app was off: late | drop | merge
+    priority: int  # 0 = most urgent ... 9 = least
+    scheduled: bool  # can be put on a schedule
+    manual: bool  # can be queued by hand (POST /v1/jobs)
+    attempts: int = 0  # tries before "dead"; 0 = the job_max_attempts setting
+    resume: bool = True  # False: a run interrupted by a stop or crash is cancelled, never re-run on its own
+
+
+KINDS = {
+    "reminder": Kind("late", 1, True, False),  # still worth knowing, marked late
+    "alert": Kind("drop", 1, True, False),  # time-critical ("leave now"): pointless when late
+    "briefing": Kind("merge", 3, True, True),  # one briefing for today, not five old ones
+    "cleanup": Kind("merge", 8, True, True),  # retention clean-up: once is enough
+    "import": Kind("late", 5, False, False),  # started by a finished upload
+    "selftest": Kind("late", 6, False, True),  # diagnostic: waits, reports progress, can fail on purpose
+    # M5: one assistant turn. Tried once (the LLM gateway already retries and falls back); after a stop or crash
+    # it is NOT run again by itself, so an action it may have half done is never repeated without the user.
+    "assistant": Kind("late", 2, False, False, attempts=1, resume=False),
+}
+
+
+class Cancelled(Exception):
+    """Raised inside a job when the user cancelled it (or the app is stopping)."""
+
+
+class _NoHooks:
+    def emit(self, event: str, record: dict[str, Any]) -> None:
+        return None
+
+
+def _iso(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat()
+
+
+def _when(text: str, tz: ZoneInfo) -> datetime:
+    """A stored or typed date/time; one without a zone is read as local time in tz."""
+    value = datetime.fromisoformat(text)
+    return value if value.tzinfo else value.replace(tzinfo=tz)
+
+
+class Context:
+    """What a running job can do: report progress, and check whether it should stop."""
+
+    def __init__(self, system: JobSystem, job: dict[str, Any]) -> None:
+        self.system, self.job, self._last = system, job, 0.0
+
+    def cancelled(self) -> bool:
+        if self.system.stopping.is_set():
+            return True
+        return bool(self.system.rows("SELECT cancel_requested FROM jobs WHERE id = ?", (self.job["id"],))[0][0])
+
+    def check(self) -> None:
+        if self.cancelled():
+            raise Cancelled()
+
+    def progress(self, fraction: float, note: str = "") -> None:
+        if fraction < 1 and time.monotonic() - self._last < 0.5:
+            return  # at most two updates a second
+        self._last = time.monotonic()
+        with self.system.store._lock:
+            self.system.store.conn.execute(
+                "UPDATE jobs SET progress = ? WHERE id = ?", (round(fraction, 4), self.job["id"])
+            )
+        self.system.feed.publish(
+            "job", id=self.job["id"], kind=self.job["kind"], status="running", progress=round(fraction, 4), note=note
+        )
+
+
+class JobSystem:
+    def __init__(
+        self,
+        data_dir: Path,
+        settings: Callable[[], Settings],
+        hooks: Any,
+        feed: Feed,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.data_dir, self.settings, self.hooks, self.feed = data_dir, settings, hooks, feed
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.store = Store.open(data_dir, self.clock)  # its own connection: never the one serving requests
+        self.services = Services(self.store, settings, hooks)
+        self.quiet = Services(self.store, settings, _NoHooks())  # bulk imports: no hook run per row
+        self.handlers: dict[str, Callable[[Context, dict[str, Any]], Any]] = {
+            "reminder": self._remind,
+            "alert": self._remind,
+            "briefing": self._briefing,
+            "cleanup": self._cleanup,
+            "selftest": self._selftest,
+        }
+        self.finished: list[Callable[[dict[str, Any]], None]] = []  # told when any job ends
+        self.running: dict[str, threading.Thread] = {}
+        self.stopping = threading.Event()
+        self.loops: list[threading.Thread] = []  # dispatcher and scheduler, joined by stop()
+        self.uploads: Any = None  # set by uploads.Uploads
+        self.assistants: Any = None  # set by assistants.attach (M5)
+
+    # ------------------------------------------------------------------ reading
+    def rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[Any]:
+        """Read under the store's lock: threads share this connection, so reads never interleave a write."""
+        with self.store._lock:
+            return self.store.conn.execute(sql, args).fetchall()
+
+    def _now(self) -> str:
+        return _iso(self.clock())
+
+    def _out(self, row: Any) -> dict[str, Any]:
+        job = dict(row)
+        job["payload"], job["errors"] = json.loads(job["payload"]), json.loads(job["errors"])
+        job["result"] = json.loads(job["result"]) if job["result"] else None
+        job["why"] = self.explain(job)
+        return job
+
+    def get(self, job_id: str) -> dict[str, Any]:
+        row = next(iter(self.rows("SELECT * FROM jobs WHERE id = ?", (job_id,))), None)
+        if row is None:
+            raise NotFound(f"job {job_id} not found")
+        return self._out(row)
+
+    def list(self, status: str | None = None, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM jobs WHERE 1 = 1", []
+        for name, value in (("status", status), ("kind", kind)):
+            if value:
+                sql += f" AND {name} = ?"
+                args.append(value)
+        return [self._out(r) for r in self.rows(sql + " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, limit))]
+
+    def paused(self) -> list[str]:
+        return [r[0] for r in self.rows("SELECT kind FROM queue_paused ORDER BY kind")]
+
+    def stats(self) -> dict[str, Any]:
+        counts = {r[0]: r[1] for r in self.rows("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
+        return {
+            "counts": counts,
+            "running": len(self.running),
+            "limit": self.settings().max_background_jobs,
+            "paused": self.paused(),
+        }
+
+    def explain(self, job: dict[str, Any]) -> str:
+        """Why a job is waiting, or what happened to it, in plain words."""
+        if job["status"] != "queued":
+            return job["reason"] or job["status"]
+        if job["kind"] in self.paused():
+            return f"waiting: the queue for {job['kind']} jobs is paused"
+        if job["run_after"] > self._now():
+            return f"waiting until {job['run_after']}" + (f" ({job['reason']})" if job["reason"] else "")
+        busy, limit = len(self.running), self.settings().max_background_jobs
+        if busy >= limit:
+            return f"waiting for a free slot: {busy} of {limit} background jobs are busy"
+        return "about to start"
+
+    # ------------------------------------------------------------------ changing
+    def _set(self, job_id: str, **values: Any) -> dict[str, Any]:
+        sets = ", ".join(f"{k} = ?" for k in values)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*values.values(), job_id))
+        job = self.get(job_id)
+        self.feed.publish(
+            "job", id=job_id, kind=job["kind"], status=job["status"], progress=job["progress"], why=job["why"]
+        )
+        return job
+
+    def enqueue(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        priority: int | None = None,
+        run_after: datetime | None = None,
+        status: str = "queued",
+        reason: str | None = None,
+        schedule_id: str | None = None,
+        due_at: str | None = None,
+    ) -> dict[str, Any]:
+        if kind not in KINDS or kind not in self.handlers:
+            raise Invalid(f"unknown job kind {kind!r}; known: {', '.join(k for k in KINDS if k in self.handlers)}")
+        if priority is not None and not 0 <= priority <= 9:
+            raise Invalid("priority must be 0 (most urgent) to 9")
+        job_id, now = uuid.uuid4().hex, self._now()
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO jobs (id, kind, payload, priority, status, max_attempts, run_after, created_at, "
+                "finished_at, reason, schedule_id, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    kind,
+                    json.dumps(payload or {}),
+                    KINDS[kind].priority if priority is None else priority,
+                    status,
+                    self._attempts(kind),
+                    _iso(run_after) if run_after else now,
+                    now,
+                    now if status != "queued" else None,
+                    reason,
+                    schedule_id,
+                    due_at,
+                ),
+            )
+        job = self.get(job_id)
+        OBSERVER.record(
+            "job.dropped" if status == "dropped" else "job.queued",
+            job_id=job_id,
+            kind=kind,
+            priority=job["priority"],
+            reason=reason or "",
+        )
+        self.feed.publish("job", id=job_id, kind=kind, status=status, progress=0, why=job["why"])
+        return job
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] == "queued":
+            OBSERVER.record("job.cancelled", job_id=job_id, kind=job["kind"])
+            return self._set(
+                job_id, status="cancelled", finished_at=self._now(), reason="cancelled by you before it started"
+            )
+        if job["status"] == "running":
+            return self._set(job_id, cancel_requested=1, reason="cancelling: it stops at its next check")
+        raise Conflict(f"job {job_id} has already finished ({job['status']})")
+
+    def retry(self, job_id: str) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] not in ("dead", "cancelled", "dropped"):
+            raise Conflict(f"only dead, cancelled or dropped jobs can be retried; this one is {job['status']}")
+        return self._set(
+            job_id,
+            status="queued",
+            attempts=0,
+            cancel_requested=0,
+            progress=0,
+            run_after=self._now(),
+            finished_at=None,
+            max_attempts=self._attempts(job["kind"]),
+            reason="retried by you",
+        )
+
+    def pause(self, kind: str, pause: bool = True) -> dict[str, Any]:
+        if kind not in KINDS:
+            raise Invalid(f"unknown job kind {kind!r}")
+        with self.store._lock, db.transaction(self.store.conn):
+            if pause:
+                self.store.conn.execute("INSERT OR IGNORE INTO queue_paused VALUES (?, ?)", (kind, self._now()))
+            else:
+                self.store.conn.execute("DELETE FROM queue_paused WHERE kind = ?", (kind,))
+        self.feed.publish("queue", kind=kind, paused=pause)
+        return self.stats()
+
+    # ------------------------------------------------------------------ running
+    def _claim(self) -> dict[str, Any] | None:
+        now = self._now()
+        with self.store._lock, db.transaction(self.store.conn):
+            row = self.store.conn.execute(
+                "UPDATE jobs SET status = 'running', started_at = ?, attempts = attempts + 1, reason = NULL "
+                "WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= ? "
+                "AND kind NOT IN (SELECT kind FROM queue_paused) ORDER BY priority, run_after, created_at LIMIT 1) "
+                "RETURNING *",
+                (now, now),
+            ).fetchall()  # read RETURNING to the end before COMMIT
+        return self._out(row[0]) if row else None
+
+    def run_next(self) -> dict[str, Any] | None:
+        """Claim the most urgent ready job and run it in this thread. Returns it, or None."""
+        job = self._claim()
+        if job:
+            self._execute(job)
+        return job
+
+    def _execute(self, job: dict[str, Any]) -> None:
+        waited = (datetime.fromisoformat(job["started_at"]) - datetime.fromisoformat(job["run_after"])).total_seconds()
+        OBSERVER.record(
+            "job.started",
+            job_id=job["id"],
+            kind=job["kind"],
+            attempt=job["attempts"],
+            waited_ms=round(max(waited, 0) * 1000, 3),
+        )
+        self.feed.publish("job", id=job["id"], kind=job["kind"], status="running", progress=0, attempt=job["attempts"])
+        t0 = time.perf_counter()
+        try:
+            result = self.handlers[job["kind"]](Context(self, job), job["payload"])
+        except Cancelled as exc:
+            if self.stopping.is_set() and not self.get(job["id"])["cancel_requested"] and not KINDS[job["kind"]].resume:
+                self._end(
+                    self._set(
+                        job["id"],
+                        status="cancelled",
+                        finished_at=self._now(),
+                        reason="interrupted when the app stopped; not run again on its own",
+                    )
+                )
+                return
+            if self.stopping.is_set() and not self.get(job["id"])["cancel_requested"]:
+                self._set(
+                    job["id"], status="queued", attempts=job["attempts"] - 1, reason="interrupted when the app stopped"
+                )
+                return
+            detail = f" ({exc})" if str(exc) else ""
+            OBSERVER.record("job.cancelled", job_id=job["id"], kind=job["kind"])
+            self._end(
+                self._set(job["id"], status="cancelled", finished_at=self._now(), reason="cancelled by you" + detail)
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - any failure of a job is handled the same way
+            self._failed(job, exc)
+            return
+        ms = round((time.perf_counter() - t0) * 1000, 3)
+        OBSERVER.record("job.done", job_id=job["id"], kind=job["kind"], attempt=job["attempts"], duration_ms=ms)
+        self._end(
+            self._set(
+                job["id"],
+                status="done",
+                progress=1,
+                finished_at=self._now(),
+                result=json.dumps(result, default=str),
+                reason=f"done in {ms / 1000:.1f} s",
+            )
+        )
+
+    def _failed(self, job: dict[str, Any], exc: Exception) -> None:
+        error = redact(f"{type(exc).__name__}: {exc}")[:500]
+        entry = {"attempt": job["attempts"], "at": self._now(), "error": error}
+        if hasattr(exc, "code") and hasattr(exc, "details"):  # a service error: keep its code and details (M5)
+            entry |= {
+                "code": exc.code,
+                "status": exc.status,
+                "message": redact(str(exc)),
+                "details": json.loads(redact(json.dumps(exc.details, default=str))),
+            }
+        errors = json.dumps([*job["errors"], entry])
+        if job["attempts"] < job["max_attempts"]:
+            wait = min(MAX_WAIT, self.settings().job_retry_seconds * 2 ** (job["attempts"] - 1))
+            OBSERVER.record(
+                "job.retry",
+                status="error",
+                job_id=job["id"],
+                kind=job["kind"],
+                attempt=job["attempts"],
+                wait_s=wait,
+                error=error,
+            )
+            self._set(
+                job["id"],
+                status="queued",
+                errors=errors,
+                run_after=_iso(self.clock() + timedelta(seconds=wait)),
+                reason=f"try {job['attempts']} of {job['max_attempts']} failed: {error}; next try in {wait} s",
+            )
+            return
+        OBSERVER.record(
+            "job.dead", status="error", job_id=job["id"], kind=job["kind"], attempts=job["attempts"], error=error
+        )
+        dead = self._set(
+            job["id"],
+            status="dead",
+            errors=errors,
+            finished_at=self._now(),
+            reason=f"failed {job['attempts']} times, last: {error}. Kept so you can see why; "
+            f"retry it with POST /v1/jobs/{job['id']}/retry",
+        )
+        log.warning("job %s (%s) is dead: %s", job["id"], job["kind"], error)
+        self.hooks.emit("job.dead", {"id": job["id"], "kind": job["kind"], "error": error})
+        self._end(dead)
+
+    def _end(self, job: dict[str, Any]) -> None:
+        for listener in self.finished:
+            listener(job)
+
+    def _attempts(self, kind: str) -> int:
+        return KINDS[kind].attempts or self.settings().job_max_attempts
+
+    def start(self) -> None:
+        """Pick up interrupted jobs, then run the dispatcher and the scheduler in the background."""
+        once = tuple(k for k, v in KINDS.items() if not v.resume)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                f"UPDATE jobs SET status = 'cancelled', finished_at = ?, reason = 'interrupted when the app stopped; "
+                f"not run again on its own - ask again if you still want it' WHERE status = 'running' "
+                f"AND kind IN ({', '.join('?' * len(once))})",
+                (self._now(), *once),
+            )
+            n = self.store.conn.execute(
+                "UPDATE jobs SET status = 'queued', attempts = MAX(attempts - 1, 0), "
+                "reason = 'interrupted when the app stopped; running it again' WHERE status = 'running'"
+            ).rowcount
+        if n:
+            OBSERVER.record("job.recovered", count=n)
+        for name, loop in (("jobs-dispatch", self._dispatch), ("jobs-schedule", self._schedule_loop)):
+            self.loops.append(threading.Thread(target=loop, name=name, daemon=True))
+            self.loops[-1].start()
+
+    def _dispatch(self) -> None:
+        while not self.stopping.wait(0.2):
+            self.running = {k: t for k, t in self.running.items() if t.is_alive()}
+            while len(self.running) < self.settings().max_background_jobs and not self.stopping.is_set():
+                job = self._claim()
+                if job is None:
+                    break
+                thread = threading.Thread(target=self._execute, args=(job,), name=f"job-{job['kind']}", daemon=True)
+                self.running[job["id"]] = thread
+                thread.start()
+
+    def _schedule_loop(self) -> None:
+        while not self.stopping.wait(1):
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - the scheduler must keep going
+                log.exception("scheduler tick failed")
+
+    def stop(self, timeout: float = 10) -> None:
+        self.stopping.set()
+        deadline = time.monotonic() + timeout
+        for thread in [*self.loops, *self.running.values()]:  # nobody touches the database after this
+            thread.join(max(0, deadline - time.monotonic()))
+
+    # ------------------------------------------------------------------ schedules
+    def _tz(self, sched: dict[str, Any]) -> str:
+        return self.settings().timezone if sched["timezone"] == "local" else sched["timezone"]
+
+    def _series(self, sched: dict[str, Any]) -> dict[str, Any]:
+        start = datetime.fromisoformat(sched["start_at"]).replace(tzinfo=ZoneInfo(self._tz(sched)))
+        rule = json.loads(sched["recurrence"]) if sched["recurrence"] else None
+        return {"start_at": _iso(start), "timezone": self._tz(sched), "recurrence": rule}
+
+    def _next(self, sched: dict[str, Any], after: datetime) -> datetime | None:
+        return next((d for d in recurrence.series_starts(self._series(sched)) if d > after), None)
+
+    def _sched(self, sched_id: str) -> dict[str, Any]:
+        row = next(iter(self.rows("SELECT * FROM schedules WHERE id = ?", (sched_id,))), None)
+        if row is None:
+            raise NotFound(f"schedule {sched_id} not found")
+        sched = dict(row)
+        sched["payload"] = json.loads(sched["payload"])
+        sched["recurrence"] = json.loads(sched["recurrence"]) if sched["recurrence"] else None
+        return sched
+
+    def schedules(self) -> list[dict[str, Any]]:
+        return [self._sched(r[0]) for r in self.rows("SELECT id FROM schedules ORDER BY created_at")]
+
+    def add_schedule(
+        self,
+        kind: str,
+        at: str,
+        timezone: str = "local",
+        repeat: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """at = the local clock time of the first run, e.g. 2026-12-21T07:00 (in `timezone`)."""
+        if kind not in KINDS or not KINDS[kind].scheduled:
+            raise Invalid(
+                f"{kind!r} cannot be scheduled; schedulable: {', '.join(k for k, v in KINDS.items() if v.scheduled)}"
+            )
+        payload = dict(payload or {})
+        if kind in ("reminder", "alert") and not str(payload.get("text", "")).strip():
+            raise Invalid(f"a {kind} needs payload.text")
+        try:
+            tz = ZoneInfo(self.settings().timezone if timezone == "local" else timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise Invalid(f"unknown time zone {timezone!r}; use an IANA name or 'local'") from None
+        try:
+            first = datetime.fromisoformat(at)
+        except ValueError:
+            raise Invalid("at must be a date and time, e.g. 2026-12-21T07:00") from None
+        wall = (first.astimezone(tz) if first.tzinfo else first).replace(tzinfo=None, microsecond=0)
+        try:
+            rule = recurrence.validate(repeat)
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+        if rule is None and wall.replace(tzinfo=tz) <= self.clock():
+            raise Invalid("a one-off schedule must be in the future")
+        sched_id, now = uuid.uuid4().hex, self._now()
+        row = {"start_at": wall.isoformat(), "timezone": timezone, "recurrence": json.dumps(rule) if rule else None}
+        nxt = self._next(row, self.clock() - timedelta(microseconds=1))
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO schedules (id, kind, payload, start_at, timezone, recurrence, next_run_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sched_id,
+                    kind,
+                    json.dumps(payload),
+                    row["start_at"],
+                    timezone,
+                    row["recurrence"],
+                    _iso(nxt) if nxt else None,
+                    now,
+                ),
+            )
+        return self._sched(sched_id)
+
+    def delete_schedule(self, sched_id: str) -> None:
+        self._sched(sched_id)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+
+    def replan(self) -> None:
+        """After the timezone setting changed: 'local' schedules follow the user's new local time."""
+        for sched in self.schedules():
+            if sched["timezone"] == "local" and sched["enabled"]:
+                after = datetime.fromisoformat(sched["last_due_at"] or sched["created_at"])
+                nxt = self._next(
+                    {**sched, "recurrence": json.dumps(sched["recurrence"]) if sched["recurrence"] else None}, after
+                )
+                with self.store._lock, db.transaction(self.store.conn):
+                    self.store.conn.execute(
+                        "UPDATE schedules SET next_run_at = ? WHERE id = ?", (_iso(nxt) if nxt else None, sched["id"])
+                    )
+
+    def tick(self) -> None:
+        """Queue what is due. Runs missed while the app was off follow their kind's rule."""
+        now = self.clock()
+        rows = self.rows(
+            "SELECT id FROM schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?", (_iso(now),)
+        )
+        for (sched_id,) in rows:
+            sched = self._sched(sched_id)
+            raw = {**sched, "recurrence": json.dumps(sched["recurrence"]) if sched["recurrence"] else None}
+            after = datetime.fromisoformat(sched["last_due_at"] or sched["created_at"])
+            due, nxt = [], None
+            for d in recurrence.series_starts(self._series(raw)):
+                if d <= after:
+                    continue
+                if d > now:
+                    nxt = d
+                    break
+                due.append(d)
+            if due:
+                self._fire(sched, due, now)
+            with self.store._lock, db.transaction(self.store.conn):
+                self.store.conn.execute(
+                    "UPDATE schedules SET last_due_at = ?, next_run_at = ?, enabled = ? WHERE id = ?",
+                    (
+                        _iso(due[-1]) if due else sched["last_due_at"],
+                        _iso(nxt) if nxt else None,
+                        int(nxt is not None),
+                        sched_id,
+                    ),
+                )
+
+    def _fire(self, sched: dict[str, Any], due: list[datetime], now: datetime) -> None:
+        kind, rule = sched["kind"], KINDS[sched["kind"]].missed
+        base = {**sched["payload"], "timezone": self._tz(sched)}
+        if rule == "merge":
+            note = f"{len(due)} runs were due while the app was off; merged into this one" if len(due) > 1 else None
+            self.enqueue(
+                kind,
+                {**base, "due_at": _iso(due[-1]), "merged": len(due)},
+                schedule_id=sched["id"],
+                due_at=_iso(due[-1]),
+                reason=note,
+            )
+            return
+        for d in due[-CATCH_UP:]:
+            late = now - d
+            if rule == "drop" and late > DROP_AFTER:
+                self.enqueue(
+                    kind,
+                    {**base, "due_at": _iso(d)},
+                    status="dropped",
+                    schedule_id=sched["id"],
+                    due_at=_iso(d),
+                    reason=f"due {_iso(d)} but {int(late.total_seconds() // 60)} minutes late (the app was off); "
+                    f"{kind} jobs are dropped when more than 15 minutes late",
+                )
+            else:
+                self.enqueue(
+                    kind,
+                    {**base, "due_at": _iso(d), "late": late > ON_TIME},
+                    schedule_id=sched["id"],
+                    due_at=_iso(d),
+                    reason=f"{int(late.total_seconds() // 60)} minutes late (the app was off)"
+                    if late > ON_TIME
+                    else None,
+                )
+
+    # ------------------------------------------------------------------ the built-in kinds
+    def _remind(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        late = bool(p.get("late"))
+        self.feed.publish(ctx.job["kind"], id=ctx.job["id"], text=p.get("text", ""), due_at=p.get("due_at"), late=late)
+        self.hooks.emit(f"{ctx.job['kind']}.due", {"id": ctx.job["id"], "text": p.get("text", ""), "late": late})
+        log.info("%s: %s%s", ctx.job["kind"], p.get("text", ""), " (late)" if late else "")
+        return {"delivered_at": self._now(), "late": late}
+
+    def _briefing(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        tz = ZoneInfo(p.get("timezone") or self.settings().timezone)
+        day = (datetime.fromisoformat(p["due_at"]) if p.get("due_at") else self.clock()).astimezone(tz).date()
+        start = datetime.combine(day, clock_time.min, tz)
+        agenda = self.services.agenda(start, start + timedelta(days=1))
+        due = lambda t: _when(t["due_at"], tz)  # noqa: E731
+        tasks = [
+            t for t in self.store.list("task", status="open") if t["due_at"] and due(t) < start + timedelta(days=1)
+        ]
+        local = lambda iso: datetime.fromisoformat(iso).astimezone(tz).strftime("%H:%M")  # noqa: E731
+        lines = [f"Briefing for {day:%A %d %B %Y} ({tz.key})"]
+        if p.get("merged", 1) > 1:
+            lines.append(
+                f"({p['merged'] - 1} earlier briefings were missed while the app was off; this one is current.)"
+            )
+        lines += [
+            "",
+            "Calendar:",
+            *(
+                [f"- {local(o['start_at'])}-{local(o['end_at'])} {o['title']}" for o in agenda]
+                or ["- nothing scheduled"]
+            ),
+        ]
+        lines += [
+            "",
+            "Tasks due:",
+            *([f"- {t['title']}" + (" (overdue)" if due(t) < start else "") for t in tasks] or ["- nothing due"]),
+        ]
+        title, body = f"Briefing {day.isoformat()}", "\n".join(lines)
+        old = [n for n in self.store.list("note") if n["title"] == title]
+        note = (
+            self.services.update("note", old[0]["id"], old[0]["version"], {"body": body})
+            if old
+            else self.services.create("note", {"title": title, "body": body, "tags": ["briefing"]})
+        )
+        self.feed.publish("briefing", id=ctx.job["id"], note_id=note["id"], day=day.isoformat())
+        return {"note_id": note["id"], "events": len(agenda), "tasks": len(tasks)}
+
+    def _cleanup(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        s = self.settings()
+        return retention.purge(self.store, s.trash_days, s.history_days)
+
+    def _selftest(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        seconds = min(float(p.get("seconds", 1)), 600)
+        steps = max(1, int(seconds * 10))
+        for i in range(steps):
+            ctx.check()
+            time.sleep(seconds / steps)
+            ctx.progress((i + 1) / steps)
+        if p.get("fail"):
+            raise RuntimeError(str(p.get("message") or "selftest was asked to fail"))
+        return {"waited_seconds": seconds}
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote src/assistant/jobs.py
+
+--- STEP 9: end of part 1 of 3
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 1 OF 3 FINISHED - now run part 2 (M5-instructions-part2-of-3.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 1 OF 3 FINISHED - now run part 2 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M4 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M5-backup-<date> (Step 2).
+
+END OF FILE

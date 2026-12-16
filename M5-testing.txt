@@ -1,0 +1,653 @@
+==============================================================================
+M5-testing.txt - check every Milestone 5 deliverable (LLM gateway and assistants)
+==============================================================================
+Do this AFTER M5 parts 1, 2 and 3 finished with: DONE - M5 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Open the repository in VS Code and open TWO terminals (+ button in the terminal panel).
+    Terminal 1 runs a TEST copy of the service; Terminal 2 runs the checks.
+  - Copy the commands between  >>> PASTE  and  <<< END , paste, press Enter, compare with EXPECT.
+  - Do the checks in order (some use what an earlier check made). They use a separate test folder
+    (your user folder\M5-check), test port 8097 and a test token. Your .env is only READ, for the
+    Claude key; nothing is written to it. Your real data and service (port 8080) are not touched.
+  - These checks call the REAL Claude API with your key: about 20 small calls, mostly Claude Haiku
+    5.5, together roughly 1-2 US cents. The automated tests (Check 15) never call a live model.
+  - Blocks that start with @' are small Python checks run by the project's own Python
+    (no proxy). Paste the whole block, from @' to the line ending in  & $py - .
+  - Claude's wording differs every time, so the checks print True/False and names; ids, times and
+    amounts differ on your machine (<id>, <amount> and similar mark those places).
+
+==============================================================================
+SETUP A - Terminal 2: create the test folder (do this first)
+==============================================================================
+>>> PASTE (Terminal 2)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M5-check"
+Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $d | Out-Null
+Set-Content -Encoding ASCII "$d\call.py" @'
+"""M5 check helper: talks to the TEST service only (no proxy). Never prints a key."""
+import glob
+import json
+import os
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:" + os.environ["M5PORT"]
+TOKEN = os.environ["M5TOKEN"]
+FOLDER = os.environ["M5CHECK"]
+OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(method, path, body=None):
+    h = {"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
+    try:
+        r = OPEN.open(req, timeout=600)
+        status, text = r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        status, text = e.code, e.read().decode()
+    return status, (json.loads(text) if text[:1] in "{[" else text)
+
+
+def chat(message, assistant="general", **extra):
+    return call("POST", "/v1/chat", {"assistant": assistant, "message": message, **extra})
+
+
+def err(body):
+    return body["error"]["code"] + ": " + body["error"]["message"] if isinstance(body, dict) and "error" in body else body
+
+
+def tries(turn_id):
+    rows = call("GET", "/v1/llm/calls?limit=100&turn_id=" + turn_id)[1]
+    return sorted(rows, key=lambda r: (r["created_at"], r["attempt"]))
+
+
+def save(name, value):
+    with open(os.path.join(FOLDER, name + ".txt"), "w") as f:
+        f.write(value)
+
+
+def load(name):
+    with open(os.path.join(FOLDER, name + ".txt")) as f:
+        return f.read()
+
+
+def records():
+    found = []
+    for f in glob.glob(os.path.join(FOLDER, "data", "observability", "runs", "*", "*", "events.jsonl")):
+        with open(f, encoding="utf-8") as fh:
+            found += [json.loads(line) for line in fh]
+    return found
+
+
+def your_key():
+    """The Claude key from your project .env - used only to check it is nowhere; never printed."""
+    with open(os.environ["M5ENV"], encoding="utf-8-sig") as f:
+        for line in f:
+            name, _, value = line.strip().partition("=")
+            if name in ("ANTHROPIC_API_KEY", "ASSISTANT_ANTHROPIC_API_KEY", "ASSISTANT_LLM_API_KEY") and value:
+                return value.strip().strip("'\"")
+    return ""
+'@
+$cfg = "$d\config.toml"
+Set-Content -Encoding ASCII $cfg @("llm_retries = 1", "llm_retry_wait_seconds = 1")
+$env:M5CHECK = $d; $env:M5PORT = "8097"; $env:M5TOKEN = "m5-check-token"; $env:M5ENV = "$PWD\.env"
+if (Test-Path .env) { Write-Host "Test folder ready: $d" -ForegroundColor Green } else { Write-Host "No .env in this folder: open the repository root" -ForegroundColor Red }
+<<< END
+
+EXPECT: Test folder ready: C:\Users\<you>\M5-check
+
+==============================================================================
+SETUP B - Terminal 1: start the TEST service (leave it running until CLEAN UP)
+==============================================================================
+>>> PASTE (Terminal 1)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M5-check"
+$env:ASSISTANT_DATA_DIR = "$d\data"
+$env:ASSISTANT_CONFIG_FILE = "$d\config.toml"
+$env:ASSISTANT_ENV_FILE = "$PWD\.env"
+$env:ASSISTANT_API_TOKEN = "m5-check-token"
+$env:ASSISTANT_PORT = "8097"; $env:PORT = "8097"
+$env:ASSISTANT_TIMEZONE = "Asia/Kolkata"
+& $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): database ready (version 5) ..., background jobs: up to 2 at once ..., then
+        listening on http://127.0.0.1:8097 (docs: /docs, Ctrl+C to stop) ..., then Application startup complete.
+        (--set hook_command= makes sure a hook script from your .env does not run for the test data.)
+
+==============================================================================
+CHECK 1 - One gateway; the key is read only from .env and never shown
+==============================================================================
+WHAT IT PROVES: the test service found your Claude key in .env and the provider is ready, yet no answer contains the
+key: providers only say set/missing; the source code holds no key; the settings view masks it.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, prov = call("GET", "/v1/llm/providers")
+a = [p for p in prov if p["name"] == "anthropic"][0]
+print("anthropic ready:", a["available"], "| key:", a["key"], "| status:", a["status"])
+print("openai:", [p for p in prov if p["name"] == "openai"][0]["status"])
+k = your_key()
+print("a Claude key is in your .env:", bool(k), "| it appears in the answer:", bool(k) and k in json.dumps(prov))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+(Select-String -Path src\assistant\*.py -Pattern 'sk-ant-[A-Za-z0-9]').Count
+& $py src\main.py config show | Select-String 'api_key'
+<<< END
+
+EXPECT:
+  anthropic ready: True | key: set | status: ready
+  openai: the langchain-openai package is not installed
+  a Claude key is in your .env: True | it appears in the answer: False
+  0
+
+  ... and for the last line, three lines like:
+  llm_api_key : '********'  from .env file .env       ('' when that name is not used)
+  anthropic_api_key: '********'  from .env file .env
+  openai_api_key: ''  from default
+If 'anthropic ready' is False with 'no API key': put ANTHROPIC_API_KEY=<your key> in .env, then
+restart the test service (Ctrl+C in Terminal 1, paste SETUP B again).
+
+==============================================================================
+CHECK 2 - Providers and their models, with prices; models can be added and changed
+==============================================================================
+WHAT IT PROVES: the catalog lists every model with provider, price per million tokens and strength tier; a model can
+be added (here one that does not exist at Anthropic, used for the fallback checks) and changed.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+for m in call("GET", "/v1/llm/models")[1]:
+    print(f"  {m['id']:18} {m['provider']}  tier {m['tier']}  ${m['input_price']:g} in / ${m['output_price']:g} out per million  {'DEFAULT' if m['default'] else ''}")
+s, m = call("POST", "/v1/llm/models", {"id": "claude-imaginary-0-1", "input_price": 0.1, "output_price": 0.5,
+            "tier": 1, "notes": "does not exist at Anthropic: used to see fallbacks"})
+print("added:", s, m["id"])
+print("price changed:", call("PATCH", "/v1/llm/models/claude-imaginary-0-1", {"output_price": 0.4})[1]["output_price"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+    claude-haiku-5-5   anthropic  tier 1  $0.1 in / $0.5 out per million  DEFAULT
+    claude-sonnet-5-5  anthropic  tier 2  $2 in / $10 out per million  
+    claude-opus-5-5    anthropic  tier 3  $4 in / $20 out per million  
+    claude-fable-5-2   anthropic  tier 4  $8 in / $40 out per million  
+  added: 201 claude-imaginary-0-1
+  price changed: 0.4
+
+==============================================================================
+CHECK 3 - The default model, and changing it is checked first
+==============================================================================
+WHAT IT PROVES: stopped if the model is disabled or Anthropic does not have it (asked for free, no tokens); warned and
+asked to confirm if it is notably stronger or more expensive; a cheaper one changes without a warning.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+print("default now:", call("GET", "/v1/llm/default")[1])
+s, r = call("PUT", "/v1/llm/default", {"model": "claude-opus-5-5"})
+print("to Opus without confirming:", s, r["error"]["code"])
+for w in r["error"]["details"]["warnings"]:
+    print("   warning:", w)
+s, r = call("PUT", "/v1/llm/default", {"model": "claude-imaginary-0-1", "confirm": True})
+print("to a model Anthropic does not have:", s, err(r))
+call("PATCH", "/v1/llm/models/claude-sonnet-5-5", {"enabled": False})
+s, r = call("PUT", "/v1/llm/default", {"model": "claude-sonnet-5-5"})
+print("to a disabled model:", s, err(r))
+call("PATCH", "/v1/llm/models/claude-sonnet-5-5", {"enabled": True})
+s, r = call("PUT", "/v1/llm/default", {"model": "claude-opus-5-5", "confirm": True})
+print("to Opus, confirmed:", s, "default is", r["default"], "(was", r["previous"] + ")")
+s, r = call("PUT", "/v1/llm/default", {"model": "claude-haiku-5-5"})
+print("back to Haiku (cheaper):", s, "warnings:", r["warnings"])
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+$env:ASSISTANT_DATA_DIR = "$d\data"; & $py src\main.py llm default; Remove-Item Env:ASSISTANT_DATA_DIR
+<<< END
+
+EXPECT:
+  default now: {'default': 'claude-haiku-5-5', 'fallbacks': ['claude-sonnet-5-5']}
+  to Opus without confirming: 409 confirm_needed
+     warning: claude-opus-5-5 is notably stronger than claude-haiku-5-5 (tier 3 vs 1); answers may be slower and cost more
+     warning: claude-opus-5-5 costs 40 times as much as claude-haiku-5-5 per token ($4.0/$20.0 vs $0.1/$0.5 per million in/out)
+  to a model Anthropic does not have: 422 model_unavailable: the default model was NOT changed: anthropic says there is no model called claude-imaginary-0-1
+  to a disabled model: 422 model_unavailable: the default model was NOT changed: claude-sonnet-5-5 is disabled in the catalog
+  to Opus, confirmed: 200 default is claude-opus-5-5 (was claude-haiku-5-5)
+  back to Haiku (cheaper): 200 warnings: []
+  default model: claude-haiku-5-5  (fallbacks: claude-sonnet-5-5)
+
+If you see 'could not confirm ... (no connection, or the key was not accepted)': check the internet and key.
+
+==============================================================================
+CHECK 4 - A real answer through the gateway, recorded with tokens and cost
+==============================================================================
+WHAT IT PROVES: the general chatbot answers through the gateway (the default model, Claude Haiku 5.5); the try is
+stored with its input, output, tokens and cost.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("In one sentence, what does an API gateway do?")
+print("status:", s, "| answered by:", r["models"], "| cost above 0:", r["cost_usd"] > 0)
+print("Claude said:", r["reply"][:300].encode("ascii", "replace").decode())
+(t,) = tries(r["turn_id"])
+print("recorded:", t["model"], "|", t["reason"], "| input tokens > 0:", t["input_tokens"] > 0, "| output tokens > 0:", t["output_tokens"] > 0)
+save("conversation", r["conversation_id"]); save("reply1", r["message_id"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  status: 200 | answered by: ['claude-haiku-5-5'] | cost above 0: True
+  Claude said: <Claude's one-sentence answer>
+  recorded: claude-haiku-5-5 | the default model | input tokens > 0: True | output tokens > 0: True
+
+==============================================================================
+CHECK 5 - Automatic fallback to another model when a call fails (and which model handled it, why)
+==============================================================================
+WHAT IT PROVES: asking for a model Anthropic does not have gives a real failure (not found); the gateway moves on to
+the next model in llm_fallbacks (claude-sonnet-5-5) and records which model answered and why.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("Say hello in three words.", model="claude-imaginary-0-1")
+print("status:", s, "| answered by:", r["models"])
+t = tries(r["turn_id"])
+print("tries:", [(x["model"], x["error_kind"] or "ok") for x in t])
+print("handled by:", call("GET", "/v1/llm/requests/" + t[-1]["request_id"])[1]["handled_by"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  status: 200 | answered by: ['claude-sonnet-5-5']
+  tries: [('claude-imaginary-0-1', 'not_found'), ('claude-sonnet-5-5', 'ok')]
+  handled by: claude-sonnet-5-5 (fallback 1 after claude-imaginary-0-1)
+
+==============================================================================
+CHECK 6 - Retries, waits, which failures and the order are settings (changed while running)
+==============================================================================
+WHAT IT PROVES: with llm_retries = 2, llm_retry_on including not_found and llm_fallbacks = imaginary-0-2, sonnet
+(set in config.toml, no restart): the failing model is tried 3 times with growing waits; a model
+missing from the catalog is skipped (and recorded); then Sonnet answers.
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("llm_retries = 2", "llm_retry_wait_seconds = 1", "llm_retry_on = ['not_found', 'timeout', 'connection']", "llm_fallbacks = ['claude-imaginary-0-2', 'claude-sonnet-5-5']"); Start-Sleep -Seconds 4
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+from datetime import datetime
+s, r = chat("Say hello in three words.", model="claude-imaginary-0-1")
+t = tries(r["turn_id"])
+print("status:", s, "| tries:", [(x["model"], x["status"], x["error_kind"]) for x in t])
+at = [datetime.fromisoformat(x["created_at"]) for x in t[:3]]
+gaps = [(b - a).total_seconds() for a, b in zip(at, at[1:])]
+print("waited between the retries:", len(gaps), "times; second wait longer than the first:", gaps[1] > gaps[0])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  status: 200 | tries: [('claude-imaginary-0-1', 'error', 'not_found'), ('claude-imaginary-0-1', 'error', 'not_found'), ('claude-imaginary-0-1', 'error', 'not_found'), ('claude-imaginary-0-2', 'skipped', 'unavailable'), ('claude-sonnet-5-5', 'ok', None)]
+  waited between the retries: 2 times; second wait longer than the first: True
+
+Terminal 1 shows: settings applied without restart: llm_fallbacks, llm_retries, llm_retry_on
+
+==============================================================================
+CHECK 7 - A clear, distinct error when every retry and fallback is used up
+==============================================================================
+WHAT IT PROVES: with nothing left to try, the answer is 503 llm_exhausted listing what was tried.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+call("POST", "/v1/llm/models", {"id": "claude-imaginary-0-2", "input_price": 0.1, "output_price": 0.5, "tier": 1})
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("llm_retries = 0", "llm_retry_wait_seconds = 1", "llm_fallbacks = ['claude-imaginary-0-2']"); Start-Sleep -Seconds 4
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("hello", model="claude-imaginary-0-1")
+print("status:", s, "| code:", r["error"]["code"])
+print("tried:", r["error"]["details"]["tried"])
+print("message starts:", r["error"]["message"].split(".")[0] + ".")
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("llm_retries = 1", "llm_retry_wait_seconds = 1"); Start-Sleep -Seconds 4
+<<< END
+
+EXPECT:
+  status: 503 | code: llm_exhausted
+  tried: ['claude-imaginary-0-1: not_found', 'claude-imaginary-0-2: not_found']
+  message starts: every model and retry was used up, nothing answered.
+
+==============================================================================
+CHECK 8 - Every request's input, output, tokens and cost - including failed tries - and the total
+==============================================================================
+WHAT IT PROVES: each try is stored; cost = tokens x catalog price; the total adds up every try; grouped by model.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+models = {m["id"]: m for m in call("GET", "/v1/llm/models")[1]}
+rows = call("GET", "/v1/llm/calls?limit=500")[1]
+good = [x for x in rows if x["status"] == "ok"][0]
+m = models[good["model"]]
+expected = (good["input_tokens"] * m["input_price"] + good["output_tokens"] * m["output_price"]) / 1e6
+print("a stored try has:", sorted(k for k in good if k in ("input", "output", "input_tokens", "output_tokens", "cost", "reason", "latency_ms")))
+print("cost = tokens x price:", abs(good["cost"] - expected) < 1e-9)
+u = call("GET", "/v1/llm/usage")[1]
+print("total = sum of every try:", abs(u["total_cost_usd"] - round(sum(x["cost"] for x in rows), 6)) < 1e-6, "| failed tries counted:", u["failed"] > 0)
+print("grouped by model:", sorted(g["name"] for g in u["groups"]))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+$env:ASSISTANT_DATA_DIR = "$d\data"; & $py src\main.py llm usage; Remove-Item Env:ASSISTANT_DATA_DIR
+<<< END
+
+EXPECT:
+  a stored try has: ['cost', 'input', 'input_tokens', 'latency_ms', 'output', 'output_tokens', 'reason']
+  cost = tokens x price: True
+  total = sum of every try: True | failed tries counted: True
+  grouped by model: ['claude-haiku-5-5', 'claude-imaginary-0-1', 'claude-imaginary-0-2', 'claude-sonnet-5-5']
+  total cost: $<amount> for <n> requests (<n> model calls, <n> failed, <n> skipped)
+    claude-sonnet-5-5            $<amount>  <n> calls  <n> in / <n> out tokens
+    claude-haiku-5-5             $<amount>  <n> calls  <n> in / <n> out tokens
+    claude-imaginary-0-1         $<amount>  <n> calls  <n> in / <n> out tokens
+    claude-imaginary-0-2         $<amount>  <n> calls  <n> in / <n> out tokens
+
+(the last lines are sorted by cost, most expensive first, so their order can differ)
+
+==============================================================================
+CHECK 9 - The calendar assistant moves a meeting through the M3 services
+==============================================================================
+WHAT IT PROVES: Claude looks the meeting up with a tool, moves it (keeping its length) through the services: the event
+gets version 2 and a history entry, like any change made through the API.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+tz = ZoneInfo("Asia/Kolkata")
+day = (datetime.now(tz) + timedelta(days=1)).replace(hour=10, minute=0, second=0, microsecond=0)
+s, e = call("POST", "/v1/events", {"title": "Project sync", "start_at": day.isoformat(), "end_at": (day + timedelta(minutes=30)).isoformat()})
+s, r = chat("Move my Project sync tomorrow to 3 pm.", "calendar")
+print("tools used:", r["tools_used"])
+ev = call("GET", "/v1/events/" + e["id"])[1]
+start, end = (datetime.fromisoformat(ev[k]).astimezone(tz) for k in ("start_at", "end_at"))
+print("now starts 15:00 tomorrow:", start.strftime("%H:%M") == "15:00" and start.date() == day.date(), "| still 30 minutes:", (end - start) == timedelta(minutes=30))
+print("version:", ev["version"], "| history:", [h["op"] for h in call("GET", "/v1/events/" + e["id"] + "/history")[1]])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  tools used: ['find_events', 'move_event']
+  now starts 15:00 tomorrow: True | still 30 minutes: True
+  version: 2 | history: ['create', 'update']
+
+(Claude's own words differ each time; the lines above are what counts. If a line says False, run the
+block once more - it is a live model - and if it stays False, copy the output and ask.)
+
+==============================================================================
+CHECK 10 - The task assistant, and three things called "the report"
+==============================================================================
+WHAT IT PROVES: with three tasks containing 'report', 'mark the report as done' changes nothing and asks which one;
+the answer 'the Expense report' then changes only that task.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+for t in ("Q4 report draft", "Report for Alpha", "Expense report"):
+    call("POST", "/v1/tasks", {"title": t})
+s, r = chat("Mark the report as done.", "tasks")
+done = [t["title"] for t in call("GET", "/v1/tasks")[1] if t["status"] == "done"]
+print("nothing changed yet:", done == [], "| it asked which one:", "?" in r["reply"])
+s, r = chat("I mean the Expense report.", "tasks", conversation_id=r["conversation_id"])
+print("done now:", [t["title"] for t in call("GET", "/v1/tasks")[1] if t["status"] == "done"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  nothing changed yet: True | it asked which one: True
+  done now: ['Expense report']
+
+==============================================================================
+CHECK 11 - The personalised assistant remembers, and every assistant keeps to it
+==============================================================================
+WHAT IT PROVES: 'remember to never schedule anything on Fridays' is saved (through the services, visible at
+/v1/memories); a new conversation with the calendar assistant then refuses a Friday booking.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("Please remember: never schedule anything on Fridays.", "personal")
+print("saved:", [m["content"] for m in call("GET", "/v1/memories")[1]])
+s, r = chat("Please book a review this Friday at 11:00.", "calendar")
+print("mentions the Friday rule:", "friday" in r["reply"].lower(), "| no review booked:", not [e for e in call("GET", "/v1/events")[1] if "review" in e["title"].lower()])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  saved: ['Never schedule anything on Fridays']
+  mentions the Friday rule: True | no review booked: True
+
+(the saved line is Claude's wording, e.g. ['Never schedule anything on Fridays'])
+
+==============================================================================
+CHECK 12 - After a restart, and with no connection (Diego on the train)
+==============================================================================
+WHAT IT PROVES: with no connection a chat fails with a clear llm_exhausted error naming 'connection', while the
+conversations and costs are still readable; after a normal restart the conversation continues and
+the assistant still knows the Friday rule.
+
+Then in Terminal 1: press Ctrl+C.
+
+>>> PASTE (Terminal 1)
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:9"; & $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): ... listening on http://127.0.0.1:8097 ... Application startup complete.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("Are you there?", conversation_id=load("conversation"))
+print("no connection:", s, r["error"]["code"], "|", r["error"]["details"]["tried"])
+print("yesterday's conversation still readable:", len(call("GET", "/v1/conversations/" + load("conversation") + "/messages")[1]), "messages")
+print("costs still readable:", call("GET", "/v1/llm/usage")[0] == 200)
+'@ | & $py -
+<<< END
+
+Then in Terminal 1: press Ctrl+C.
+
+>>> PASTE (Terminal 1)
+Remove-Item Env:ANTHROPIC_BASE_URL; & $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): ... listening on http://127.0.0.1:8097 ... Application startup complete.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, r = chat("What did I ask you to remember?", conversation_id=load("conversation"))
+print("same conversation continues:", s == 200 and r["conversation_id"] == load("conversation"), "| knows the Friday rule:", "friday" in r["reply"].lower())
+'@ | & $py -
+<<< END
+
+EXPECT:
+  no connection: 503 llm_exhausted | ['claude-haiku-5-5: connection, connection', 'claude-sonnet-5-5: connection, connection']
+  yesterday's conversation still readable: 3 messages
+  costs still readable: True
+  same conversation continues: True | knows the Friday rule: True
+
+==============================================================================
+CHECK 13 - Wording versions, ratings and per-assistant style (a teammate rewrites the wording)
+==============================================================================
+WHAT IT PROVES: a new version of the general chatbot's wording is used from now on; replies are rated; each version
+shows its replies, thumbs up/down and average cost, so old and new can be compared; style per assistant.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+s, v = call("POST", "/v1/assistants/general/prompts", {"text": "You are a friendly assistant. Answer in at most two short sentences.", "note": "teammate's rewrite"})
+print("new wording:", s, "version", v["version"])
+s, r = chat("Give me one tip for a productive morning.")
+call("POST", "/v1/messages/" + load("reply1") + "/feedback", {"rating": "up"})
+call("POST", "/v1/messages/" + r["message_id"] + "/feedback", {"rating": "down", "reason": "too generic"})
+for p in call("GET", "/v1/assistants/general/prompts")[1]:
+    print(f"  version {p['version']}: replies {p['replies']}, up {p['up']}, down {p['down']}, average cost above 0: {(p['average_cost'] or 0) > 0}, in use: {p['active']}")
+print("style:", call("PUT", "/v1/assistants/general", {"style": "short answers"})[1]["style"])
+print("back to version 1:", call("PUT", "/v1/assistants/general", {"prompt_version": 1})[1]["prompt_version"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  new wording: 201 version 2
+    version 1: replies 4, up 1, down 0, average cost above 0: True, in use: False
+    version 2: replies 1, up 0, down 1, average cost above 0: True, in use: True
+  style: short answers
+  back to version 1: 1
+
+==============================================================================
+CHECK 14 - Keys never appear in responses, logs, observability or the database
+==============================================================================
+WHAT IT PROVES: your real key is searched for (never printed) in every answer, the log files, the observability files
+and every byte of the test database; a key pasted into a chat is masked before it is stored or sent.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+import glob
+s, r = chat("Is this key safe to share? sk-ant-api03-PASTED-EXAMPLE-0000000000")
+lines = call("GET", "/v1/conversations/" + r["conversation_id"] + "/messages")[1]
+print("pasted key masked in the conversation:", "PASTED-EXAMPLE" not in json.dumps(lines) and "********" in lines[0]["content"])
+k = your_key()
+answers = "".join(json.dumps(call("GET", p)[1]) for p in ("/v1/llm/providers", "/v1/llm/models", "/v1/llm/usage", "/v1/llm/calls?limit=500", "/v1/conversations", "/v1/jobs", "/v1/assistants", "/v1/memories"))
+files = [f for f in glob.glob(os.path.join(FOLDER, "data", "**", "*"), recursive=True) if os.path.isfile(f)]
+found = [os.path.basename(f) for f in files if k.encode() in open(f, "rb").read()]
+print("key in any answer:", k in answers, "| files searched:", len(files) > 5, "| files holding the key:", found)
+'@ | & $py -
+<<< END
+
+EXPECT:
+  pasted key masked in the conversation: True
+  key in any answer: False | files searched: True | files holding the key: []
+
+==============================================================================
+CHECK 15 - Automated tests that do not call a live model
+==============================================================================
+WHAT IT PROVES: 36 M5 tests with scripted models (no key, no internet) cover retry and fallback, the exhausted error,
+default-model checks and warnings, cost and the total, keys never shown, and the assistants;
+all M1-M5 tests pass together.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_gateway.py -vv
+& $py -m pytest tests\test_assistants.py tests\test_api_llm.py
+& $py -m pytest
+<<< END
+
+EXPECT:
+  tests/test_gateway.py::test_failures_are_retried_with_growing_waits_on_the_same_model PASSED
+  tests/test_gateway.py::test_rate_limit_waits_as_long_as_the_provider_asks PASSED
+  tests/test_gateway.py::test_odd_empty_answer_counts_as_a_failure_and_is_retried PASSED
+  tests/test_gateway.py::test_falls_back_to_the_next_model_when_retries_are_used_up PASSED
+  tests/test_gateway.py::test_credit_run_out_moves_straight_to_another_provider PASSED
+  tests/test_gateway.py::test_what_is_retried_and_what_falls_back_are_settings PASSED
+  tests/test_gateway.py::test_bad_request_stops_at_once PASSED
+  tests/test_gateway.py::test_exhausted_error_says_everything_that_was_tried PASSED
+  tests/test_gateway.py::test_failure_kinds PASSED
+  tests/test_gateway.py::test_default_model_change_is_checked_and_warned PASSED
+  tests/test_gateway.py::test_a_model_asked_for_by_name_is_checked_too PASSED
+  tests/test_gateway.py::test_catalog_add_update_and_providers PASSED
+  tests/test_gateway.py::test_cost_per_call_and_the_total PASSED
+  tests/test_gateway.py::test_keys_never_appear_in_records_logs_or_answers PASSED
+  tests/test_gateway.py::test_langsmith_tracing_is_off PASSED
+  15 passed in <time>
+  21 passed in <time>
+  161 passed in <time>
+
+==============================================================================
+CHECK 16 - Observability: model calls recorded in the same system
+==============================================================================
+WHAT IT PROVES: every try is an llm.call record (model, tokens, cost, time); turns, exhausted errors and default
+changes are recorded too, next to the M3/M4 records.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M5CHECK"]); from call import *
+rec = records()
+print(sorted({r["event"] for r in rec if r["event"].startswith(("llm.", "assistant."))}))
+c = [r for r in rec if r["event"] == "llm.call"][-1]
+print("an llm.call has:", sorted(k for k in c if k in ("model", "input_tokens", "output_tokens", "cost_usd", "duration_ms", "result", "run_id")))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  ['assistant.turn', 'llm.call', 'llm.default_changed', 'llm.exhausted']
+  an llm.call has: ['cost_usd', 'duration_ms', 'input_tokens', 'model', 'output_tokens', 'result', 'run_id']
+
+==============================================================================
+CHECK 17 - The M5 plan
+==============================================================================
+WHAT IT PROVES: the one-page plan exists: risks, assumptions, what the brief did not say, done-when.
+
+>>> PASTE (Terminal 2)
+Get-Content docs\M5-plan.md | Select-String '^## '
+<<< END
+
+EXPECT:
+  ## Risks
+  ## Assumptions
+  ## Not clear from the brief (decided, see gap-log.md rows 35-44)
+  ## Done when
+
+==============================================================================
+CLEAN UP
+==============================================================================
+Terminal 1: press Ctrl+C (the test service stops with: stopped), then:
+>>> PASTE (Terminal 1)
+Remove-Item Env:ASSISTANT_DATA_DIR, Env:ASSISTANT_CONFIG_FILE, Env:ASSISTANT_ENV_FILE, Env:ASSISTANT_API_TOKEN, Env:ASSISTANT_PORT, Env:PORT, Env:ASSISTANT_TIMEZONE, Env:ANTHROPIC_BASE_URL -ErrorAction SilentlyContinue
+<<< END
+
+>>> PASTE (Terminal 2)
+Remove-Item Env:M5CHECK, Env:M5PORT, Env:M5TOKEN, Env:M5ENV -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$HOME\M5-check"
+git status
+<<< END
+
+EXPECT: git status lists only project files (the test folder was outside the repository).
+
+==============================================================================
+QUICK SUMMARY - which check proves which M5 deliverable (PDF pages 8-9)
+==============================================================================
+  One gateway (LangChain + LangGraph); keys only from .env, never stored/logged/returned  CHECK 1, 14
+  Add and update models; list providers and models with prices ...................... CHECK 2
+  A changeable default model; checked (stop) and warned when it changes .............. CHECK 3
+  Automatic fallback to another model or provider when a call fails or times out ...... CHECK 5
+  Retries, waits, failure kinds and fallback order are settings, not code ............. CHECK 6
+  A clear, distinct error when every retry and fallback is used up ................... CHECK 7
+  A record of every request with tokens and cost (failed tries too), one total ........ CHECK 4, 8
+  General, personalised, calendar and task assistants; changes through the services ... CHECK 4, 9-11
+  Scenario: restart, no signal, long chats, 'the report', rewritten wording, the bill .. CHECK 10-13
+  Automated tests that do not call a live model ...................................... CHECK 15
+  Observability of model calls ...................................................... CHECK 16
+  Stretch: per-assistant style; which model handled a request and why ................ CHECK 13, 5
+  One-page plan ("Before you code") .................................................. CHECK 17
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE
