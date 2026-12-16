@@ -1,0 +1,1828 @@
+==============================================================================
+M4-instructions-part2-of-3.txt
+M4 - background work - job queue, work limiter, schedules (reminders, daily briefing), resumable uploads, live progress feed, streaming, cache  |  PART 2 OF 3
+==============================================================================
+Upgrades the project from M3 to M4. This part contains: Steps 0-9, 6 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M4-instructions-part2-of-3.txt.
+  2. In VS Code open the repository (on your milestone-4 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M4-instructions-part2-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.10: src/assistant/jobs.py - NEW, 649 lines. job queue, work limiter, retries, dead jobs, cancel, pause, schedules and missed-run rules
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/jobs.py' @'
+"""Background work: a job queue in SQLite, a work limiter, and schedules (reminders, daily briefing).
+
+Rules (also in docs/jobs-rules.md):
+- Jobs live in the database, so they survive restarts. A job that was running when the app stopped
+  runs again at the next start (that interrupted try does not count as a failure).
+- The most urgent ready job runs first (priority 0 = most urgent ... 9). At most `max_background_jobs`
+  run at once, in their own threads with their own database connection, so a burst of background
+  work never takes the threads or locks that answer the user's requests.
+- A failed job is retried after job_retry_seconds, then twice as long each time (max 1 hour). After
+  job_max_attempts tries it is marked dead: kept with every error, shown on the progress feed, sent to
+  the hook script, and retryable by hand. It never disappears silently.
+- Schedules repeat at the same local time (recurrence.py); timezone "local" follows the user's
+  current `timezone` setting, so a 07:00 briefing stays at 07:00 where the user is.
+- Runs missed while the app was off follow the rule of their kind: reminders run late (marked late),
+  alerts are dropped when more than 15 minutes late (with the reason kept), briefings and clean-ups
+  are merged into one run.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from datetime import time as clock_time
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import db, recurrence, retention
+from .feed import Feed
+from .observe import OBSERVER
+from .redact import redact
+from .services import Conflict, Invalid, NotFound, Services
+from .settings import Settings
+from .store import Store
+
+log = logging.getLogger(__name__)
+ON_TIME = timedelta(minutes=1)  # later than this counts as "late"
+DROP_AFTER = timedelta(minutes=15)  # "drop" kinds still run when at most this late
+MAX_WAIT = 3600  # longest wait between retries, in seconds
+CATCH_UP = 50  # "late" kinds: at most this many missed runs are caught up
+
+
+@dataclass(frozen=True)
+class Kind:
+    missed: str  # what happens to runs missed while the app was off: late | drop | merge
+    priority: int  # 0 = most urgent ... 9 = least
+    scheduled: bool  # can be put on a schedule
+    manual: bool  # can be queued by hand (POST /v1/jobs)
+
+
+KINDS = {
+    "reminder": Kind("late", 1, True, False),  # still worth knowing, marked late
+    "alert": Kind("drop", 1, True, False),  # time-critical ("leave now"): pointless when late
+    "briefing": Kind("merge", 3, True, True),  # one briefing for today, not five old ones
+    "cleanup": Kind("merge", 8, True, True),  # retention clean-up: once is enough
+    "import": Kind("late", 5, False, False),  # started by a finished upload
+    "selftest": Kind("late", 6, False, True),  # diagnostic: waits, reports progress, can fail on purpose
+}
+
+
+class Cancelled(Exception):
+    """Raised inside a job when the user cancelled it (or the app is stopping)."""
+
+
+class _NoHooks:
+    def emit(self, event: str, record: dict[str, Any]) -> None:
+        return None
+
+
+def _iso(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat()
+
+
+def _when(text: str, tz: ZoneInfo) -> datetime:
+    """A stored or typed date/time; one without a zone is read as local time in tz."""
+    value = datetime.fromisoformat(text)
+    return value if value.tzinfo else value.replace(tzinfo=tz)
+
+
+class Context:
+    """What a running job can do: report progress, and check whether it should stop."""
+
+    def __init__(self, system: JobSystem, job: dict[str, Any]) -> None:
+        self.system, self.job, self._last = system, job, 0.0
+
+    def cancelled(self) -> bool:
+        if self.system.stopping.is_set():
+            return True
+        return bool(self.system.rows("SELECT cancel_requested FROM jobs WHERE id = ?", (self.job["id"],))[0][0])
+
+    def check(self) -> None:
+        if self.cancelled():
+            raise Cancelled()
+
+    def progress(self, fraction: float, note: str = "") -> None:
+        if fraction < 1 and time.monotonic() - self._last < 0.5:
+            return  # at most two updates a second
+        self._last = time.monotonic()
+        with self.system.store._lock:
+            self.system.store.conn.execute(
+                "UPDATE jobs SET progress = ? WHERE id = ?", (round(fraction, 4), self.job["id"])
+            )
+        self.system.feed.publish(
+            "job", id=self.job["id"], kind=self.job["kind"], status="running", progress=round(fraction, 4), note=note
+        )
+
+
+class JobSystem:
+    def __init__(
+        self,
+        data_dir: Path,
+        settings: Callable[[], Settings],
+        hooks: Any,
+        feed: Feed,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.data_dir, self.settings, self.hooks, self.feed = data_dir, settings, hooks, feed
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self.store = Store.open(data_dir, self.clock)  # its own connection: never the one serving requests
+        self.services = Services(self.store, settings, hooks)
+        self.quiet = Services(self.store, settings, _NoHooks())  # bulk imports: no hook run per row
+        self.handlers: dict[str, Callable[[Context, dict[str, Any]], Any]] = {
+            "reminder": self._remind,
+            "alert": self._remind,
+            "briefing": self._briefing,
+            "cleanup": self._cleanup,
+            "selftest": self._selftest,
+        }
+        self.finished: list[Callable[[dict[str, Any]], None]] = []  # told when any job ends
+        self.running: dict[str, threading.Thread] = {}
+        self.stopping = threading.Event()
+        self.loops: list[threading.Thread] = []  # dispatcher and scheduler, joined by stop()
+        self.uploads: Any = None  # set by uploads.Uploads
+
+    # ------------------------------------------------------------------ reading
+    def rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[Any]:
+        """Read under the store's lock: threads share this connection, so reads never interleave a write."""
+        with self.store._lock:
+            return self.store.conn.execute(sql, args).fetchall()
+
+    def _now(self) -> str:
+        return _iso(self.clock())
+
+    def _out(self, row: Any) -> dict[str, Any]:
+        job = dict(row)
+        job["payload"], job["errors"] = json.loads(job["payload"]), json.loads(job["errors"])
+        job["result"] = json.loads(job["result"]) if job["result"] else None
+        job["why"] = self.explain(job)
+        return job
+
+    def get(self, job_id: str) -> dict[str, Any]:
+        row = next(iter(self.rows("SELECT * FROM jobs WHERE id = ?", (job_id,))), None)
+        if row is None:
+            raise NotFound(f"job {job_id} not found")
+        return self._out(row)
+
+    def list(self, status: str | None = None, kind: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+        sql, args = "SELECT * FROM jobs WHERE 1 = 1", []
+        for name, value in (("status", status), ("kind", kind)):
+            if value:
+                sql += f" AND {name} = ?"
+                args.append(value)
+        return [self._out(r) for r in self.rows(sql + " ORDER BY created_at DESC, rowid DESC LIMIT ?", (*args, limit))]
+
+    def paused(self) -> list[str]:
+        return [r[0] for r in self.rows("SELECT kind FROM queue_paused ORDER BY kind")]
+
+    def stats(self) -> dict[str, Any]:
+        counts = {r[0]: r[1] for r in self.rows("SELECT status, COUNT(*) FROM jobs GROUP BY status")}
+        return {
+            "counts": counts,
+            "running": len(self.running),
+            "limit": self.settings().max_background_jobs,
+            "paused": self.paused(),
+        }
+
+    def explain(self, job: dict[str, Any]) -> str:
+        """Why a job is waiting, or what happened to it, in plain words."""
+        if job["status"] != "queued":
+            return job["reason"] or job["status"]
+        if job["kind"] in self.paused():
+            return f"waiting: the queue for {job['kind']} jobs is paused"
+        if job["run_after"] > self._now():
+            return f"waiting until {job['run_after']}" + (f" ({job['reason']})" if job["reason"] else "")
+        busy, limit = len(self.running), self.settings().max_background_jobs
+        if busy >= limit:
+            return f"waiting for a free slot: {busy} of {limit} background jobs are busy"
+        return "about to start"
+
+    # ------------------------------------------------------------------ changing
+    def _set(self, job_id: str, **values: Any) -> dict[str, Any]:
+        sets = ", ".join(f"{k} = ?" for k in values)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(f"UPDATE jobs SET {sets} WHERE id = ?", (*values.values(), job_id))
+        job = self.get(job_id)
+        self.feed.publish(
+            "job", id=job_id, kind=job["kind"], status=job["status"], progress=job["progress"], why=job["why"]
+        )
+        return job
+
+    def enqueue(
+        self,
+        kind: str,
+        payload: dict[str, Any] | None = None,
+        priority: int | None = None,
+        run_after: datetime | None = None,
+        status: str = "queued",
+        reason: str | None = None,
+        schedule_id: str | None = None,
+        due_at: str | None = None,
+    ) -> dict[str, Any]:
+        if kind not in KINDS or kind not in self.handlers:
+            raise Invalid(f"unknown job kind {kind!r}; known: {', '.join(k for k in KINDS if k in self.handlers)}")
+        if priority is not None and not 0 <= priority <= 9:
+            raise Invalid("priority must be 0 (most urgent) to 9")
+        job_id, now = uuid.uuid4().hex, self._now()
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO jobs (id, kind, payload, priority, status, max_attempts, run_after, created_at, "
+                "finished_at, reason, schedule_id, due_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    job_id,
+                    kind,
+                    json.dumps(payload or {}),
+                    KINDS[kind].priority if priority is None else priority,
+                    status,
+                    self.settings().job_max_attempts,
+                    _iso(run_after) if run_after else now,
+                    now,
+                    now if status != "queued" else None,
+                    reason,
+                    schedule_id,
+                    due_at,
+                ),
+            )
+        job = self.get(job_id)
+        OBSERVER.record(
+            "job.dropped" if status == "dropped" else "job.queued",
+            job_id=job_id,
+            kind=kind,
+            priority=job["priority"],
+            reason=reason or "",
+        )
+        self.feed.publish("job", id=job_id, kind=kind, status=status, progress=0, why=job["why"])
+        return job
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] == "queued":
+            OBSERVER.record("job.cancelled", job_id=job_id, kind=job["kind"])
+            return self._set(
+                job_id, status="cancelled", finished_at=self._now(), reason="cancelled by you before it started"
+            )
+        if job["status"] == "running":
+            return self._set(job_id, cancel_requested=1, reason="cancelling: it stops at its next check")
+        raise Conflict(f"job {job_id} has already finished ({job['status']})")
+
+    def retry(self, job_id: str) -> dict[str, Any]:
+        job = self.get(job_id)
+        if job["status"] not in ("dead", "cancelled", "dropped"):
+            raise Conflict(f"only dead, cancelled or dropped jobs can be retried; this one is {job['status']}")
+        return self._set(
+            job_id,
+            status="queued",
+            attempts=0,
+            cancel_requested=0,
+            progress=0,
+            run_after=self._now(),
+            finished_at=None,
+            max_attempts=self.settings().job_max_attempts,
+            reason="retried by you",
+        )
+
+    def pause(self, kind: str, pause: bool = True) -> dict[str, Any]:
+        if kind not in KINDS:
+            raise Invalid(f"unknown job kind {kind!r}")
+        with self.store._lock, db.transaction(self.store.conn):
+            if pause:
+                self.store.conn.execute("INSERT OR IGNORE INTO queue_paused VALUES (?, ?)", (kind, self._now()))
+            else:
+                self.store.conn.execute("DELETE FROM queue_paused WHERE kind = ?", (kind,))
+        self.feed.publish("queue", kind=kind, paused=pause)
+        return self.stats()
+
+    # ------------------------------------------------------------------ running
+    def _claim(self) -> dict[str, Any] | None:
+        now = self._now()
+        with self.store._lock, db.transaction(self.store.conn):
+            row = self.store.conn.execute(
+                "UPDATE jobs SET status = 'running', started_at = ?, attempts = attempts + 1, reason = NULL "
+                "WHERE id = (SELECT id FROM jobs WHERE status = 'queued' AND run_after <= ? "
+                "AND kind NOT IN (SELECT kind FROM queue_paused) ORDER BY priority, run_after, created_at LIMIT 1) "
+                "RETURNING *",
+                (now, now),
+            ).fetchall()  # read RETURNING to the end before COMMIT
+        return self._out(row[0]) if row else None
+
+    def run_next(self) -> dict[str, Any] | None:
+        """Claim the most urgent ready job and run it in this thread. Returns it, or None."""
+        job = self._claim()
+        if job:
+            self._execute(job)
+        return job
+
+    def _execute(self, job: dict[str, Any]) -> None:
+        waited = (datetime.fromisoformat(job["started_at"]) - datetime.fromisoformat(job["run_after"])).total_seconds()
+        OBSERVER.record(
+            "job.started",
+            job_id=job["id"],
+            kind=job["kind"],
+            attempt=job["attempts"],
+            waited_ms=round(max(waited, 0) * 1000, 3),
+        )
+        self.feed.publish("job", id=job["id"], kind=job["kind"], status="running", progress=0, attempt=job["attempts"])
+        t0 = time.perf_counter()
+        try:
+            result = self.handlers[job["kind"]](Context(self, job), job["payload"])
+        except Cancelled as exc:
+            if self.stopping.is_set() and not self.get(job["id"])["cancel_requested"]:
+                self._set(
+                    job["id"], status="queued", attempts=job["attempts"] - 1, reason="interrupted when the app stopped"
+                )
+                return
+            detail = f" ({exc})" if str(exc) else ""
+            OBSERVER.record("job.cancelled", job_id=job["id"], kind=job["kind"])
+            self._end(
+                self._set(job["id"], status="cancelled", finished_at=self._now(), reason="cancelled by you" + detail)
+            )
+            return
+        except Exception as exc:  # noqa: BLE001 - any failure of a job is handled the same way
+            self._failed(job, exc)
+            return
+        ms = round((time.perf_counter() - t0) * 1000, 3)
+        OBSERVER.record("job.done", job_id=job["id"], kind=job["kind"], attempt=job["attempts"], duration_ms=ms)
+        self._end(
+            self._set(
+                job["id"],
+                status="done",
+                progress=1,
+                finished_at=self._now(),
+                result=json.dumps(result, default=str),
+                reason=f"done in {ms / 1000:.1f} s",
+            )
+        )
+
+    def _failed(self, job: dict[str, Any], exc: Exception) -> None:
+        error = redact(f"{type(exc).__name__}: {exc}")[:500]
+        errors = json.dumps([*job["errors"], {"attempt": job["attempts"], "at": self._now(), "error": error}])
+        if job["attempts"] < job["max_attempts"]:
+            wait = min(MAX_WAIT, self.settings().job_retry_seconds * 2 ** (job["attempts"] - 1))
+            OBSERVER.record(
+                "job.retry",
+                status="error",
+                job_id=job["id"],
+                kind=job["kind"],
+                attempt=job["attempts"],
+                wait_s=wait,
+                error=error,
+            )
+            self._set(
+                job["id"],
+                status="queued",
+                errors=errors,
+                run_after=_iso(self.clock() + timedelta(seconds=wait)),
+                reason=f"try {job['attempts']} of {job['max_attempts']} failed: {error}; next try in {wait} s",
+            )
+            return
+        OBSERVER.record(
+            "job.dead", status="error", job_id=job["id"], kind=job["kind"], attempts=job["attempts"], error=error
+        )
+        dead = self._set(
+            job["id"],
+            status="dead",
+            errors=errors,
+            finished_at=self._now(),
+            reason=f"failed {job['attempts']} times, last: {error}. Kept so you can see why; "
+            f"retry it with POST /v1/jobs/{job['id']}/retry",
+        )
+        log.warning("job %s (%s) is dead: %s", job["id"], job["kind"], error)
+        self.hooks.emit("job.dead", {"id": job["id"], "kind": job["kind"], "error": error})
+        self._end(dead)
+
+    def _end(self, job: dict[str, Any]) -> None:
+        for listener in self.finished:
+            listener(job)
+
+    def start(self) -> None:
+        """Pick up interrupted jobs, then run the dispatcher and the scheduler in the background."""
+        with self.store._lock, db.transaction(self.store.conn):
+            n = self.store.conn.execute(
+                "UPDATE jobs SET status = 'queued', attempts = MAX(attempts - 1, 0), "
+                "reason = 'interrupted when the app stopped; running it again' WHERE status = 'running'"
+            ).rowcount
+        if n:
+            OBSERVER.record("job.recovered", count=n)
+        for name, loop in (("jobs-dispatch", self._dispatch), ("jobs-schedule", self._schedule_loop)):
+            self.loops.append(threading.Thread(target=loop, name=name, daemon=True))
+            self.loops[-1].start()
+
+    def _dispatch(self) -> None:
+        while not self.stopping.wait(0.2):
+            self.running = {k: t for k, t in self.running.items() if t.is_alive()}
+            while len(self.running) < self.settings().max_background_jobs and not self.stopping.is_set():
+                job = self._claim()
+                if job is None:
+                    break
+                thread = threading.Thread(target=self._execute, args=(job,), name=f"job-{job['kind']}", daemon=True)
+                self.running[job["id"]] = thread
+                thread.start()
+
+    def _schedule_loop(self) -> None:
+        while not self.stopping.wait(1):
+            try:
+                self.tick()
+            except Exception:  # noqa: BLE001 - the scheduler must keep going
+                log.exception("scheduler tick failed")
+
+    def stop(self, timeout: float = 10) -> None:
+        self.stopping.set()
+        deadline = time.monotonic() + timeout
+        for thread in [*self.loops, *self.running.values()]:  # nobody touches the database after this
+            thread.join(max(0, deadline - time.monotonic()))
+
+    # ------------------------------------------------------------------ schedules
+    def _tz(self, sched: dict[str, Any]) -> str:
+        return self.settings().timezone if sched["timezone"] == "local" else sched["timezone"]
+
+    def _series(self, sched: dict[str, Any]) -> dict[str, Any]:
+        start = datetime.fromisoformat(sched["start_at"]).replace(tzinfo=ZoneInfo(self._tz(sched)))
+        rule = json.loads(sched["recurrence"]) if sched["recurrence"] else None
+        return {"start_at": _iso(start), "timezone": self._tz(sched), "recurrence": rule}
+
+    def _next(self, sched: dict[str, Any], after: datetime) -> datetime | None:
+        return next((d for d in recurrence.series_starts(self._series(sched)) if d > after), None)
+
+    def _sched(self, sched_id: str) -> dict[str, Any]:
+        row = next(iter(self.rows("SELECT * FROM schedules WHERE id = ?", (sched_id,))), None)
+        if row is None:
+            raise NotFound(f"schedule {sched_id} not found")
+        sched = dict(row)
+        sched["payload"] = json.loads(sched["payload"])
+        sched["recurrence"] = json.loads(sched["recurrence"]) if sched["recurrence"] else None
+        return sched
+
+    def schedules(self) -> list[dict[str, Any]]:
+        return [self._sched(r[0]) for r in self.rows("SELECT id FROM schedules ORDER BY created_at")]
+
+    def add_schedule(
+        self,
+        kind: str,
+        at: str,
+        timezone: str = "local",
+        repeat: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """at = the local clock time of the first run, e.g. 2026-12-21T07:00 (in `timezone`)."""
+        if kind not in KINDS or not KINDS[kind].scheduled:
+            raise Invalid(
+                f"{kind!r} cannot be scheduled; schedulable: {', '.join(k for k, v in KINDS.items() if v.scheduled)}"
+            )
+        payload = dict(payload or {})
+        if kind in ("reminder", "alert") and not str(payload.get("text", "")).strip():
+            raise Invalid(f"a {kind} needs payload.text")
+        try:
+            tz = ZoneInfo(self.settings().timezone if timezone == "local" else timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise Invalid(f"unknown time zone {timezone!r}; use an IANA name or 'local'") from None
+        try:
+            first = datetime.fromisoformat(at)
+        except ValueError:
+            raise Invalid("at must be a date and time, e.g. 2026-12-21T07:00") from None
+        wall = (first.astimezone(tz) if first.tzinfo else first).replace(tzinfo=None, microsecond=0)
+        try:
+            rule = recurrence.validate(repeat)
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+        if rule is None and wall.replace(tzinfo=tz) <= self.clock():
+            raise Invalid("a one-off schedule must be in the future")
+        sched_id, now = uuid.uuid4().hex, self._now()
+        row = {"start_at": wall.isoformat(), "timezone": timezone, "recurrence": json.dumps(rule) if rule else None}
+        nxt = self._next(row, self.clock() - timedelta(microseconds=1))
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO schedules (id, kind, payload, start_at, timezone, recurrence, next_run_at, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    sched_id,
+                    kind,
+                    json.dumps(payload),
+                    row["start_at"],
+                    timezone,
+                    row["recurrence"],
+                    _iso(nxt) if nxt else None,
+                    now,
+                ),
+            )
+        return self._sched(sched_id)
+
+    def delete_schedule(self, sched_id: str) -> None:
+        self._sched(sched_id)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute("DELETE FROM schedules WHERE id = ?", (sched_id,))
+
+    def replan(self) -> None:
+        """After the timezone setting changed: 'local' schedules follow the user's new local time."""
+        for sched in self.schedules():
+            if sched["timezone"] == "local" and sched["enabled"]:
+                after = datetime.fromisoformat(sched["last_due_at"] or sched["created_at"])
+                nxt = self._next(
+                    {**sched, "recurrence": json.dumps(sched["recurrence"]) if sched["recurrence"] else None}, after
+                )
+                with self.store._lock, db.transaction(self.store.conn):
+                    self.store.conn.execute(
+                        "UPDATE schedules SET next_run_at = ? WHERE id = ?", (_iso(nxt) if nxt else None, sched["id"])
+                    )
+
+    def tick(self) -> None:
+        """Queue what is due. Runs missed while the app was off follow their kind's rule."""
+        now = self.clock()
+        rows = self.rows(
+            "SELECT id FROM schedules WHERE enabled = 1 AND next_run_at IS NOT NULL AND next_run_at <= ?", (_iso(now),)
+        )
+        for (sched_id,) in rows:
+            sched = self._sched(sched_id)
+            raw = {**sched, "recurrence": json.dumps(sched["recurrence"]) if sched["recurrence"] else None}
+            after = datetime.fromisoformat(sched["last_due_at"] or sched["created_at"])
+            due, nxt = [], None
+            for d in recurrence.series_starts(self._series(raw)):
+                if d <= after:
+                    continue
+                if d > now:
+                    nxt = d
+                    break
+                due.append(d)
+            if due:
+                self._fire(sched, due, now)
+            with self.store._lock, db.transaction(self.store.conn):
+                self.store.conn.execute(
+                    "UPDATE schedules SET last_due_at = ?, next_run_at = ?, enabled = ? WHERE id = ?",
+                    (
+                        _iso(due[-1]) if due else sched["last_due_at"],
+                        _iso(nxt) if nxt else None,
+                        int(nxt is not None),
+                        sched_id,
+                    ),
+                )
+
+    def _fire(self, sched: dict[str, Any], due: list[datetime], now: datetime) -> None:
+        kind, rule = sched["kind"], KINDS[sched["kind"]].missed
+        base = {**sched["payload"], "timezone": self._tz(sched)}
+        if rule == "merge":
+            note = f"{len(due)} runs were due while the app was off; merged into this one" if len(due) > 1 else None
+            self.enqueue(
+                kind,
+                {**base, "due_at": _iso(due[-1]), "merged": len(due)},
+                schedule_id=sched["id"],
+                due_at=_iso(due[-1]),
+                reason=note,
+            )
+            return
+        for d in due[-CATCH_UP:]:
+            late = now - d
+            if rule == "drop" and late > DROP_AFTER:
+                self.enqueue(
+                    kind,
+                    {**base, "due_at": _iso(d)},
+                    status="dropped",
+                    schedule_id=sched["id"],
+                    due_at=_iso(d),
+                    reason=f"due {_iso(d)} but {int(late.total_seconds() // 60)} minutes late (the app was off); "
+                    f"{kind} jobs are dropped when more than 15 minutes late",
+                )
+            else:
+                self.enqueue(
+                    kind,
+                    {**base, "due_at": _iso(d), "late": late > ON_TIME},
+                    schedule_id=sched["id"],
+                    due_at=_iso(d),
+                    reason=f"{int(late.total_seconds() // 60)} minutes late (the app was off)"
+                    if late > ON_TIME
+                    else None,
+                )
+
+    # ------------------------------------------------------------------ the built-in kinds
+    def _remind(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        late = bool(p.get("late"))
+        self.feed.publish(ctx.job["kind"], id=ctx.job["id"], text=p.get("text", ""), due_at=p.get("due_at"), late=late)
+        self.hooks.emit(f"{ctx.job['kind']}.due", {"id": ctx.job["id"], "text": p.get("text", ""), "late": late})
+        log.info("%s: %s%s", ctx.job["kind"], p.get("text", ""), " (late)" if late else "")
+        return {"delivered_at": self._now(), "late": late}
+
+    def _briefing(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        tz = ZoneInfo(p.get("timezone") or self.settings().timezone)
+        day = (datetime.fromisoformat(p["due_at"]) if p.get("due_at") else self.clock()).astimezone(tz).date()
+        start = datetime.combine(day, clock_time.min, tz)
+        agenda = self.services.agenda(start, start + timedelta(days=1))
+        due = lambda t: _when(t["due_at"], tz)  # noqa: E731
+        tasks = [
+            t for t in self.store.list("task", status="open") if t["due_at"] and due(t) < start + timedelta(days=1)
+        ]
+        local = lambda iso: datetime.fromisoformat(iso).astimezone(tz).strftime("%H:%M")  # noqa: E731
+        lines = [f"Briefing for {day:%A %d %B %Y} ({tz.key})"]
+        if p.get("merged", 1) > 1:
+            lines.append(
+                f"({p['merged'] - 1} earlier briefings were missed while the app was off; this one is current.)"
+            )
+        lines += [
+            "",
+            "Calendar:",
+            *(
+                [f"- {local(o['start_at'])}-{local(o['end_at'])} {o['title']}" for o in agenda]
+                or ["- nothing scheduled"]
+            ),
+        ]
+        lines += [
+            "",
+            "Tasks due:",
+            *([f"- {t['title']}" + (" (overdue)" if due(t) < start else "") for t in tasks] or ["- nothing due"]),
+        ]
+        title, body = f"Briefing {day.isoformat()}", "\n".join(lines)
+        old = [n for n in self.store.list("note") if n["title"] == title]
+        note = (
+            self.services.update("note", old[0]["id"], old[0]["version"], {"body": body})
+            if old
+            else self.services.create("note", {"title": title, "body": body, "tags": ["briefing"]})
+        )
+        self.feed.publish("briefing", id=ctx.job["id"], note_id=note["id"], day=day.isoformat())
+        return {"note_id": note["id"], "events": len(agenda), "tasks": len(tasks)}
+
+    def _cleanup(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        s = self.settings()
+        return retention.purge(self.store, s.trash_days, s.history_days)
+
+    def _selftest(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        seconds = min(float(p.get("seconds", 1)), 600)
+        steps = max(1, int(seconds * 10))
+        for i in range(steps):
+            ctx.check()
+            time.sleep(seconds / steps)
+            ctx.progress((i + 1) / steps)
+        if p.get("fail"):
+            raise RuntimeError(str(p.get("message") or "selftest was asked to fail"))
+        return {"waited_seconds": seconds}
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote src/assistant/jobs.py
+
+--- STEP 4.11: src/assistant/retention.py - CHANGED in M4 (replaces the old file), 131 lines. removes old finished jobs (dead ones are kept longer)
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/retention.py' @'
+"""How long data is kept. Plain-language rules (also in docs/data-rules.md):
+
+1. Trash: anything you delete stays in the trash for `trash_days` (default 30), then it is
+   removed for good, together with its history. A deleted project takes its tasks with it;
+   its notes and events are kept and simply lose the link to the project.
+2. History: old versions are kept for `history_days` (default 365). The newest 10 versions
+   of every record are always kept, however old.
+3. Memories with an expiry date are removed once that date has passed.
+4. Empty conversations (no messages) older than `trash_days` are removed as scraps.
+5. Remembered request keys (safe retries, M3) are forgotten after 1 day.
+6. Finished background jobs (M4) are kept for `trash_days`; dead jobs (failed for good) for
+   `history_days`, so there is time to see why they failed.
+Everything else (projects, tasks, notes, events, workflows, conversations with messages)
+is kept until you delete it. preview() shows what the next clean-up would remove.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import db
+from .store import KINDS, Store
+
+KEEP_VERSIONS = 10
+
+
+def _rules(trash_days: int, history_days: int, now: datetime) -> list[tuple[str, str, str, tuple[Any, ...]]]:
+    trash_cutoff = (now - timedelta(days=trash_days)).isoformat()
+    history_cutoff = (now - timedelta(days=history_days)).isoformat()
+    rules = [
+        (f"in the trash for more than {trash_days} days", kind, "deleted_at < ?", (trash_cutoff,)) for kind in KINDS
+    ]
+    rules.append(("expired memory", "memory", "expires_at < ? AND deleted_at IS NULL", (now.isoformat(),)))
+    rules.append(
+        (
+            f"empty conversation older than {trash_days} days",
+            "conversation",
+            "created_at < ? AND deleted_at IS NULL AND id NOT IN (SELECT conversation_id FROM messages)",
+            (trash_cutoff,),
+        )
+    )
+    rules.append(("old history", "history", "changed_at < ?", (history_cutoff,)))
+    return rules
+
+
+_OLD_VERSIONS = (
+    "SELECT id FROM history WHERE changed_at < ? AND id NOT IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+    f"(PARTITION BY kind, record_id ORDER BY version DESC) AS n FROM history) WHERE n <= {KEEP_VERSIONS})"
+)
+
+
+def preview(store: Store, trash_days: int, history_days: int) -> list[dict[str, Any]]:
+    """Everything the next clean-up would remove, with the rule that removes it."""
+    found = []
+    for reason, kind, where, args in _rules(trash_days, history_days, store.clock()):
+        if kind == "history":
+            n = len(store.conn.execute(_OLD_VERSIONS, args).fetchall())
+            if n:
+                found.append({"reason": reason, "kind": "history", "id": f"{n} old versions"})
+            continue
+        for row in store.conn.execute(f"SELECT id FROM {KINDS[kind].table} WHERE {where}", args):
+            found.append({"reason": reason, "kind": kind, "id": row["id"]})
+    keys = store.conn.execute(
+        "SELECT COUNT(*) FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)
+    ).fetchone()[0]
+    if keys:
+        found.append({"reason": "request key older than 1 day", "kind": "request key", "id": f"{keys} keys"})
+    for n, reason in _old_jobs(store, trash_days, history_days, delete=False):
+        found.append({"reason": reason, "kind": "job", "id": f"{n} jobs"})
+    return found
+
+
+def _old_jobs(store: Store, trash_days: int, history_days: int, delete: bool) -> list[tuple[int, str]]:
+    rules = [
+        ("status IN ('done', 'cancelled', 'dropped') AND finished_at < ?", trash_days, "finished job"),
+        ("status = 'dead' AND finished_at < ?", history_days, "dead job"),
+    ]
+    out = []
+    for where, days, label in rules:
+        cutoff = (store.clock() - timedelta(days=days)).isoformat()
+        sql = f"{'DELETE' if delete else 'SELECT COUNT(*)'} FROM jobs WHERE {where}"
+        cur = store.conn.execute(sql, (cutoff,))
+        n = cur.rowcount if delete else cur.fetchone()[0]
+        if n:
+            out.append((n, f"{label} older than {days} days"))
+    return out
+
+
+def _key_cutoff(store: Store) -> str:
+    return (store.clock() - timedelta(days=1)).isoformat()
+
+
+def purge(store: Store, trash_days: int, history_days: int) -> dict[str, int]:
+    """Apply the rules in one transaction (all or nothing). Returns how many items went, per kind."""
+    removed: dict[str, int] = {}
+    with store._lock, db.transaction(store.conn):
+        for _, kind, where, args in _rules(trash_days, history_days, store.clock()):
+            if kind == "history":
+                ids = [r[0] for r in store.conn.execute(_OLD_VERSIONS, args)]
+                store.conn.executemany("DELETE FROM history WHERE id = ?", [(i,) for i in ids])
+                if ids:
+                    removed["history"] = len(ids)
+                continue
+            table = KINDS[kind].table
+            ids = [r[0] for r in store.conn.execute(f"SELECT id FROM {table} WHERE {where}", args)]
+            for record_id in ids:
+                if kind == "conversation":
+                    for (msg,) in store.conn.execute("SELECT id FROM messages WHERE conversation_id = ?", (record_id,)):
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'message' AND record_id = ?", (msg,))
+                if kind == "project":  # tasks go with their project (ON DELETE CASCADE): forget them too
+                    tasks = [
+                        r[0] for r in store.conn.execute("SELECT id FROM tasks WHERE project_id = ?", (record_id,))
+                    ]
+                    if tasks:
+                        removed["task"] = removed.get("task", 0) + len(tasks)
+                    for task in tasks:
+                        store.conn.execute("DELETE FROM history WHERE kind = 'task' AND record_id = ?", (task,))
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'task' AND record_id = ?", (task,))
+                store.conn.execute(f"DELETE FROM {table} WHERE id = ?", (record_id,))
+                store.conn.execute("DELETE FROM history WHERE kind = ? AND record_id = ?", (kind, record_id))
+                store.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+            if ids:
+                removed[kind] = removed.get(kind, 0) + len(ids)
+        keys = store.conn.execute("DELETE FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)).rowcount
+        if keys:
+            removed["request key"] = keys
+        jobs = sum(n for n, _ in _old_jobs(store, trash_days, history_days, delete=True))
+        if jobs:
+            removed["job"] = jobs
+    return removed
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote src/assistant/retention.py
+
+--- STEP 4.12: src/assistant/services.py - CHANGED in M4 (replaces the old file), 267 lines. calendar answers cached until any event changes
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/services.py' @'
+"""Service layer: the application rules for calendar, tasks, notes and files, however they are called.
+
+The HTTP API (api.py) is a thin layer over this; later milestones (agents) call it directly.
+Rules enforced here, never in the transport:
+- every change to an existing record needs the version the caller last saw (stale-copy protection);
+- event times need a time zone; series rules and exceptions follow recurrence.py;
+- a new or moved event reports the events it clashes with (it is still saved: double-booking is allowed);
+- every file operation is confined to the user's workspaces (workspace.py);
+- hooks are told about task and event changes after they are saved.
+Errors are ServiceError subclasses with a stable code; api.py turns them into HTTP responses.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import recurrence
+from .hooks import Hooks
+from .observe import OBSERVER
+from .settings import Settings
+from .store import ConflictError, NotFoundError, Store
+from .workspace import OutsideWorkspace, resolve
+
+KINDS = ("task", "event", "note")
+CLASH_HORIZON = timedelta(days=90)
+CACHE_SECONDS, CACHE_ENTRIES = 300, 64  # calendar answers: reused at most 5 minutes, at most 64 kept
+SERIES_FIELDS = {"start_at", "end_at", "timezone", "recurrence"}
+
+
+class ServiceError(Exception):
+    status, code = 400, "bad_request"
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
+
+class NotFound(ServiceError):
+    status, code = 404, "not_found"
+
+
+class Invalid(ServiceError):
+    status, code = 422, "invalid_input"
+
+
+class Forbidden(ServiceError):
+    status, code = 403, "outside_workspace"
+
+
+class Conflict(ServiceError):
+    status, code = 409, "conflict"
+
+
+def _aware(value: Any, name: str) -> datetime:
+    when = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    if when.tzinfo is None:
+        raise Invalid(f"{name} must include a time zone, e.g. 2026-12-16T09:00:00+05:30")
+    return when.astimezone(UTC)
+
+
+class Services:
+    def __init__(self, store: Store, settings: Callable[[], Settings], hooks: Hooks) -> None:
+        self.store, self.settings, self.hooks = store, settings, hooks
+        self._cache: dict[tuple[str, str], tuple[tuple[int, int], list[dict[str, Any]], float]] = {}
+
+    # ------------------------------------------------------------------ records (tasks, events, notes)
+    def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except NotFoundError as exc:
+            raise NotFound(str(exc)) from None
+        except ConflictError as exc:
+            fields = {f: {"yours": mine, "saved": saved} for f, (mine, saved) in exc.fields.items()}
+            raise Conflict(f"{exc} - reload it and try again", {"fields": fields, "current": exc.current}) from None
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+
+    def _kind(self, kind: str) -> str:
+        if kind not in KINDS:
+            raise NotFound(f"unknown kind {kind!r}")
+        return kind
+
+    def _event_values(self, values: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, Any]:
+        if "exceptions" in values:
+            raise Invalid("exceptions are changed one occurrence at a time (move or cancel an occurrence)")
+        if "timezone" in values:
+            try:
+                ZoneInfo(values["timezone"])
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                raise Invalid(f"unknown time zone {values['timezone']!r}, e.g. Europe/London") from None
+        if "recurrence" in values:
+            values["recurrence"] = self._call(recurrence.validate, values["recurrence"])
+        if current is not None and SERIES_FIELDS & values.keys() and current.get("recurrence"):
+            values["exceptions"] = {}  # the series moved: old one-off changes no longer line up
+        return values
+
+    def clashes(self, event: dict[str, Any]) -> list[dict[str, Any]]:
+        """Other events overlapping this one within the next CLASH_HORIZON (series included)."""
+        start = datetime.fromisoformat(event["start_at"])
+        mine = recurrence.occurrences(event, start, start + CLASH_HORIZON)
+        found = []
+        for other in self.store.list("event"):
+            if other["id"] == event["id"]:
+                continue
+            for theirs in recurrence.occurrences(other, start, start + CLASH_HORIZON):
+                if any(o["start_at"] < theirs["end_at"] and theirs["start_at"] < o["end_at"] for o in mine):
+                    found.append(theirs)
+        return sorted(found, key=lambda o: o["start_at"])[:20]
+
+    def _done(self, kind: str, record: dict[str, Any], change: str) -> dict[str, Any]:
+        if kind in ("task", "event"):
+            self.hooks.emit(f"{kind}.{change}", record)
+        if kind == "event" and change != "deleted":
+            record = {**record, "clashes": self.clashes(record)}
+        return record
+
+    def create(self, kind: str, values: dict[str, Any]) -> dict[str, Any]:
+        if self._kind(kind) == "event":
+            values = self._event_values(dict(values))
+        return self._done(kind, self._call(self.store.create, kind, **values), "created")
+
+    def get(self, kind: str, record_id: str) -> dict[str, Any]:
+        return self._call(self.store.get, self._kind(kind), record_id)
+
+    def list(self, kind: str, **filters: Any) -> list[dict[str, Any]]:
+        return self._call(self.store.list, self._kind(kind), **{k: v for k, v in filters.items() if v is not None})
+
+    def update(self, kind: str, record_id: str, version: int, changes: dict[str, Any]) -> dict[str, Any]:
+        """version = the version the caller last saw. Changes by others to other fields are merged;
+        the same field changed by someone else -> Conflict with both values (nothing is saved)."""
+        if not changes:
+            raise Invalid("nothing to change")
+        if self._kind(kind) == "event":
+            changes = self._event_values(dict(changes), self.get(kind, record_id))
+        record = self._call(self.store.update, kind, record_id, expected_version=version, **changes)
+        return self._done(kind, record, "updated")
+
+    def delete(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        """Moves to the trash; refused if the record changed since `version`."""
+        record = self.get(kind, record_id)
+        affected = self._call(self.store.delete, kind, record_id, expected_version=version)
+        self._done(kind, {**record, "deleted": True}, "deleted")
+        return affected
+
+    def history(self, kind: str, record_id: str) -> list[dict[str, Any]]:
+        """All saved versions, also for a record in the trash (so it can be looked at before restoring)."""
+        versions = self.store.history(self._kind(kind), record_id)
+        if not versions:
+            raise NotFound(f"{kind} {record_id} not found")
+        return versions
+
+    def restore_version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        return self._done(kind, self._call(self.store.restore_version, self._kind(kind), record_id, version), "updated")
+
+    def search(self, text: str) -> list[dict[str, Any]]:
+        return self.store.search(text)
+
+    # ------------------------------------------------------------------ calendar
+    def agenda(self, start: Any, end: Any) -> list[dict[str, Any]]:
+        """Every occurrence (series expanded, exceptions applied) overlapping [start, end)."""
+        return self.agenda_cached(start, end)[0]
+
+    def agenda_cached(self, start: Any, end: Any) -> tuple[list[dict[str, Any]], bool]:
+        """Same as agenda, reusing an earlier answer ONLY if no event changed since (M4 cache).
+        The fingerprint is the newest event history entry plus their count: every create, change,
+        delete, restore or clean-up of any event changes it, so a cached answer is never out of date."""
+        begin, finish = _aware(start, "start"), _aware(end, "end")
+        if not timedelta(0) < finish - begin <= timedelta(days=366):
+            raise Invalid("end must be after start, at most 366 days later")
+        stamp = tuple(
+            self.store.conn.execute(
+                "SELECT COALESCE(MAX(id), 0), COUNT(*) FROM history WHERE kind = 'event'"
+            ).fetchone()
+        )
+        key, now = (begin.isoformat(), finish.isoformat()), time.monotonic()
+        cached = self._cache.get(key)
+        if cached and cached[0] == stamp and now - cached[2] < CACHE_SECONDS:
+            OBSERVER.record("cache", name="calendar", hit=True)
+            return [dict(o) for o in cached[1]], True
+        found = sorted(
+            (o for e in self.store.list("event") for o in recurrence.occurrences(e, begin, finish)),
+            key=lambda o: o["start_at"],
+        )
+        self._cache[key] = (stamp, found, now)
+        while len(self._cache) > CACHE_ENTRIES:
+            self._cache.pop(next(iter(self._cache)))
+        OBSERVER.record("cache", name="calendar", hit=False)
+        return [dict(o) for o in found], False
+
+    def change_occurrence(
+        self,
+        event_id: str,
+        occurrence: str,
+        version: int,
+        start_at: Any = None,
+        end_at: Any = None,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Move or cancel ONE occurrence of a repeating event; the rest of the series is unchanged."""
+        event = self.get("event", event_id)
+        original = _aware(occurrence, "occurrence")
+        if not event.get("recurrence") or not recurrence.is_occurrence(event, original):
+            raise NotFound(f"{occurrence} is not an occurrence of this event")
+        exceptions = dict(event.get("exceptions") or {})
+        if cancel:
+            exceptions[original.isoformat()] = None
+        else:
+            if start_at is None or end_at is None:
+                raise Invalid("give start_at and end_at to move an occurrence, or cancel: true")
+            begin, finish = _aware(start_at, "start_at"), _aware(end_at, "end_at")
+            if finish < begin or abs(begin - original) > recurrence.MAX_MOVE:
+                raise Invalid("an occurrence must end after it starts and move by at most 30 days")
+            exceptions[original.isoformat()] = {"start_at": begin.isoformat(), "end_at": finish.isoformat()}
+        record = self._call(self.store.update, "event", event_id, expected_version=version, exceptions=exceptions)
+        return self._done("event", record, "updated")
+
+    # ------------------------------------------------------------------ files (always inside a workspace)
+    def _path(self, workspace: str, path: str) -> Any:
+        try:
+            return resolve(self.settings().workspaces, workspace, path)
+        except OutsideWorkspace as exc:
+            raise Forbidden(str(exc)) from None
+
+    def workspaces(self) -> list[dict[str, str]]:
+        return [{"name": w.name, "path": str(w)} for w in self.settings().workspaces]
+
+    def list_files(self, workspace: str, path: str = "") -> list[dict[str, Any]]:
+        folder = self._path(workspace, path)
+        if not folder.is_dir():
+            raise NotFound(f"folder {path!r} not found in {workspace!r}")
+        return [
+            {"name": p.name, "folder": p.is_dir(), "bytes": p.stat().st_size if p.is_file() else None}
+            for p in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        ]
+
+    def read_file(self, workspace: str, path: str) -> str:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        if target.stat().st_size > self.settings().max_request_bytes:
+            raise Invalid("file is larger than max_request_bytes")
+        try:
+            return target.read_bytes().decode("utf-8")  # exactly as stored, line endings included
+        except UnicodeDecodeError:
+            raise Invalid("only UTF-8 text files can be read through the API") from None
+
+    def write_file(self, workspace: str, path: str, content: str) -> dict[str, Any]:
+        target = self._path(workspace, path)
+        if target.is_dir():
+            raise Invalid(f"{path!r} is a folder")
+        if not target.parent.is_dir():
+            raise NotFound(f"folder for {path!r} does not exist in {workspace!r}")
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(content, encoding="utf-8", newline="")
+        os.replace(tmp, target)  # all or nothing
+        return {"workspace": workspace, "path": path, "bytes": target.stat().st_size}
+
+    def delete_file(self, workspace: str, path: str) -> None:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        target.unlink()
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote src/assistant/services.py
+
+--- STEP 4.13: src/assistant/settings.py - CHANGED in M4 (replaces the old file), 271 lines. adds max_background_jobs, job_max_attempts, job_retry_seconds, max_upload_bytes
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token, llm_api_key) are accepted only from .env or the environment.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key"})
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+WHOLE_NUMBERS = {
+    "port": (1, 65535),
+    "trash_days": (1, 3650),
+    "history_days": (1, 36500),
+    "rate_limit_per_minute": (1, 100_000),
+    "max_request_bytes": (1024, 100 * 1024 * 1024),
+    "max_background_jobs": (1, 16),
+    "job_max_attempts": (1, 20),
+    "job_retry_seconds": (1, 3600),
+    "max_upload_bytes": (1024, 10 * 1024**3),
+}
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+    trash_days: int = 30  # deleted records stay restorable this long (M2 retention)
+    history_days: int = 365  # old versions are kept this long (the newest 10 always stay)
+    workspaces: tuple[Path, ...] = ()  # the ONLY folders file operations may touch (M3); none = no file access
+    rate_limit_per_minute: int = 600  # API requests allowed per minute; more get 429 Too Many Requests
+    max_request_bytes: int = 1_048_576  # larger request bodies get 413 Payload Too Large
+    hook_command: str = ""  # run after tasks/events change; the change arrives as JSON on stdin
+    max_background_jobs: int = 2  # background jobs running at once (M4 work limiter); requests are never queued
+    job_max_attempts: int = 5  # tries before a failing job is marked dead (kept, visible, retryable by hand)
+    job_retry_seconds: int = 10  # first retry wait; doubles each time (10 s, 20 s, 40 s, ... at most 1 hour)
+    max_upload_bytes: int = 200 * 1024 * 1024  # largest file accepted by a resumable upload
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _workspaces(value: object) -> tuple[Path, ...]:
+    """A list (config.toml) or text with ; between folders (environment, .env, --set)."""
+    items = value.split(";") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list of folders, e.g. workspaces = ['C:\\Users\\me\\Work']")
+    folders = []
+    for item in (i.strip() for i in items if i.strip()):
+        path = Path(item).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(f"{item!r} must be an existing folder given with its full path")
+        folders.append(path.resolve())
+    names = [f.name.lower() for f in folders]
+    if len(set(names)) != len(names):
+        raise ValueError("two workspace folders have the same name; each folder name must be unique")
+    return tuple(folders)
+
+
+def _convert(name: str, value: object) -> object:
+    if name in WHOLE_NUMBERS:
+        low, high = WHOLE_NUMBERS[name]
+        try:
+            number = int(str(value))
+        except ValueError:
+            number = low - 1
+        if isinstance(value, bool) or not low <= number <= high:
+            raise ValueError(f"must be a whole number from {low} to {high}")
+        return number
+    if name == "workspaces":
+        return _workspaces(value)
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name == "hook_command":
+        return value.strip()
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.14: src/assistant/uploads.py - NEW, 247 lines. resumable uploads, safety checks, import job with progress and cancel
+#>>>>> BEGIN STEP 4.14 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/uploads.py' @'
+"""Resumable uploads, checked for safety, then imported by a job the user can cancel.
+
+1. POST /v1/uploads {filename, size, content_type, sha256 (optional)} -> an upload id.
+2. PUT /v1/uploads/{id}?offset=<bytes received so far> with the next piece as the raw body
+   (each piece at most max_request_bytes). After an interruption, GET /v1/uploads/{id} says how much
+   arrived; continue from there. A wrong offset gets 409 with the expected one, so nothing is doubled.
+3. After the last piece the file is checked: exact size, SHA-256 if given, and that it really is what
+   its name and type claim (file signature, or valid UTF-8 text without NUL bytes). Programs and
+   archives are always refused. A refused file is deleted and the reason is kept.
+4. A checked file is imported by a background job: a CSV with a `title` column becomes tasks, .txt/.md
+   becomes a note, other accepted files are kept for later milestones. The import can be cancelled;
+   what was already imported is kept and the reason says how far it got.
+Unfinished uploads are forgotten (and their pieces deleted) after one day.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import re
+import threading
+import uuid
+from collections import defaultdict
+from datetime import UTC, timedelta
+from pathlib import Path, PureWindowsPath
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from . import db
+from .jobs import Cancelled, Context, JobSystem, _when
+from .observe import OBSERVER
+from .services import Conflict, Invalid, NotFound, ServiceError
+
+TYPES = {  # extension: (accepted content types, required file signature or None for UTF-8 text)
+    ".txt": (("text/plain",), None),
+    ".md": (("text/markdown", "text/x-markdown", "text/plain"), None),
+    ".csv": (("text/csv", "application/vnd.ms-excel", "text/plain"), None),
+    ".json": (("application/json", "text/json"), None),
+    ".pdf": (("application/pdf",), b"%PDF-"),
+    ".png": (("image/png",), b"\x89PNG\r\n\x1a\n"),
+    ".jpg": (("image/jpeg",), b"\xff\xd8\xff"),
+    ".jpeg": (("image/jpeg",), b"\xff\xd8\xff"),
+}
+DANGEROUS = (b"MZ", b"\x7fELF", b"PK\x03\x04", b"#!", b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe", b"Rar!", b"7z\xbc\xaf")
+FORGET_AFTER = timedelta(days=1)
+
+
+class TooLarge(ServiceError):
+    status, code = 413, "payload_too_large"
+
+
+def safe_name(filename: str) -> str:
+    name = PureWindowsPath(filename).name.strip().strip(".")  # drops any folder part, Windows or not
+    if not name or len(name) > 200 or re.search(r'[<>:"/\\|?*\x00-\x1f]', name):
+        raise Invalid("give a plain file name (no folders or special characters)")
+    return name
+
+
+def check_content(path: Path, ext: str) -> str | None:
+    """None if the file is what it claims to be, otherwise the reason it is refused."""
+    with path.open("rb") as f:
+        head = f.read(16)
+    if head.startswith(DANGEROUS):
+        return f"this looks like a program or an archive, not a {ext} file, so it was refused"
+    signature = TYPES[ext][1]
+    if signature is not None:
+        return (
+            None
+            if head.startswith(signature)
+            else f"this is not a real {ext} file: its content does not match its name"
+        )
+    try:
+        text = path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        return f"this is not a UTF-8 text file, so it cannot be a {ext} file"
+    if "\x00" in text:
+        return f"this contains binary data, so it cannot be a {ext} file"
+    if ext == ".json":
+        try:
+            json.loads(text)
+        except ValueError:
+            return "this is not valid JSON"
+    return None
+
+
+class Uploads:
+    def __init__(self, jobs: JobSystem) -> None:
+        self.jobs, self.store, self.folder = jobs, jobs.store, jobs.data_dir / "uploads"
+        self.locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
+        jobs.handlers["import"] = self._import
+        jobs.uploads = self
+        jobs.finished.append(self._job_ended)
+
+    def _row(self, upload_id: str) -> dict[str, Any]:
+        row = next(iter(self.jobs.rows("SELECT * FROM uploads WHERE id = ?", (upload_id,))), None)
+        if row is None:
+            raise NotFound(f"upload {upload_id} not found")
+        up = dict(row)
+        up["progress"] = round(up["received"] / up["size"], 4)
+        return up
+
+    def _update(self, upload_id: str, **values: Any) -> dict[str, Any]:
+        sets = ", ".join(f"{k} = ?" for k in values)
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                f"UPDATE uploads SET {sets}, updated_at = ? WHERE id = ?",
+                (*values.values(), self.jobs._now(), upload_id),
+            )
+        up = self._row(upload_id)
+        self.jobs.feed.publish(
+            "upload",
+            id=upload_id,
+            filename=up["filename"],
+            status=up["status"],
+            progress=up["progress"],
+            detail=up["detail"],
+        )
+        return up
+
+    def get(self, upload_id: str) -> dict[str, Any]:
+        return self._row(upload_id)
+
+    def create(self, filename: str, size: int, content_type: str, sha256: str | None = None) -> dict[str, Any]:
+        name, limit = safe_name(filename), self.jobs.settings().max_upload_bytes
+        ext = Path(name).suffix.lower()
+        if ext not in TYPES:
+            raise Invalid(f"{ext or 'files without an extension'} are not accepted; accepted: {', '.join(TYPES)}")
+        kind = content_type.split(";")[0].strip().lower()
+        if kind not in TYPES[ext][0]:
+            raise Invalid(f"the type says {kind} but the name says {ext}; they must match")
+        if not 0 < size <= limit:
+            raise TooLarge(f"size must be between 1 byte and max_upload_bytes ({limit} bytes)")
+        if sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", sha256.lower()):
+            raise Invalid("sha256 must be 64 hexadecimal characters")
+        upload_id, now = uuid.uuid4().hex, self.jobs._now()
+        self.folder.mkdir(parents=True, exist_ok=True)
+        self._part(upload_id).touch()
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO uploads (id, filename, size, content_type, sha256, status, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, 'receiving', ?, ?)",
+                (upload_id, name, size, kind, sha256.lower() if sha256 else None, now, now),
+            )
+        return self._update(upload_id, received=0)
+
+    def _part(self, upload_id: str) -> Path:
+        return self.folder / f"{upload_id}.part"
+
+    def put(self, upload_id: str, offset: int, data: bytes) -> dict[str, Any]:
+        with self.locks[upload_id]:
+            up = self._row(upload_id)
+            if up["status"] != "receiving":
+                raise Conflict(f"this upload is {up['status']}; it takes no more data")
+            if offset != up["received"]:
+                raise Conflict(
+                    f"expected offset {up['received']}: that is how many bytes have arrived",
+                    {"expected_offset": up["received"]},
+                )
+            if up["received"] + len(data) > up["size"]:
+                raise Invalid(f"more data than the {up['size']} bytes announced")
+            with self._part(upload_id).open("r+b") as f:
+                f.truncate(up["received"])  # drop a half-written piece from an interrupted try
+                f.seek(up["received"])
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            up = self._update(upload_id, received=up["received"] + len(data))
+            return self._finish(up) if up["received"] == up["size"] else up
+
+    def _finish(self, up: dict[str, Any]) -> dict[str, Any]:
+        part, ext = self._part(up["id"]), Path(up["filename"]).suffix.lower()
+        problem = None
+        if up["sha256"] and hashlib.sha256(part.read_bytes()).hexdigest() != up["sha256"]:
+            problem = "the file's SHA-256 does not match the one you gave: it was damaged on the way"
+        problem = problem or check_content(part, ext)
+        if problem:
+            part.unlink(missing_ok=True)
+            self._update(up["id"], status="rejected", detail=problem)
+            OBSERVER.record("upload.rejected", status="error", upload_id=up["id"], reason=problem)
+            raise Invalid(problem)
+        final = self.folder / f"{up['id']}-{up['filename']}"
+        os.replace(part, final)
+        job = self.jobs.enqueue("import", {"upload_id": up["id"], "path": str(final), "filename": up["filename"]})
+        OBSERVER.record("upload.checked", upload_id=up["id"], bytes=up["size"], job_id=job["id"])
+        return self._update(up["id"], status="importing", job_id=job["id"], detail="checked; import queued")
+
+    def cancel(self, upload_id: str) -> dict[str, Any]:
+        up = self._row(upload_id)
+        if up["status"] == "receiving":
+            self._part(upload_id).unlink(missing_ok=True)
+            return self._update(upload_id, status="cancelled", detail="cancelled by you")
+        if up["status"] == "importing":
+            self.jobs.cancel(up["job_id"])
+            return self._row(upload_id)
+        raise Conflict(f"this upload is already {up['status']}")
+
+    def forget_unfinished(self) -> int:
+        cutoff = (self.jobs.clock() - FORGET_AFTER).isoformat()
+        old = [
+            r[0]
+            for r in self.jobs.rows("SELECT id FROM uploads WHERE status = 'receiving' AND updated_at < ?", (cutoff,))
+        ]
+        for upload_id in old:
+            self._part(upload_id).unlink(missing_ok=True)
+            self._update(upload_id, status="expired", detail="unfinished for more than a day")
+        return len(old)
+
+    def _job_ended(self, job: dict[str, Any]) -> None:
+        upload_id = job["payload"].get("upload_id") if job["kind"] == "import" else None
+        if upload_id:
+            status = {"done": "imported", "dead": "failed", "cancelled": "cancelled"}[job["status"]]
+            self._update(upload_id, status=status, detail=job["reason"])
+
+    def _import(self, ctx: Context, p: dict[str, Any]) -> dict[str, Any]:
+        path = Path(p["path"])
+        ext = path.suffix.lower()
+        if ext in (".txt", ".md"):
+            note = self.jobs.quiet.create("note", {"title": p["filename"], "body": path.read_bytes().decode("utf-8")})
+            return {"note_id": note["id"]}
+        if ext != ".csv":
+            return {"kept": str(path), "note": "kept for the documents milestone"}
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.DictReader(f))
+        if not rows or "title" not in {k.strip().lower() for k in rows[0] if k}:
+            return {"kept": str(path), "note": "no 'title' column, so nothing was turned into tasks"}
+        created, problems = 0, []
+        for i, row in enumerate(rows, start=1):
+            if ctx.cancelled():
+                raise Cancelled(f"after {i - 1} of {len(rows)} rows; the {created} tasks already created are kept")
+            values = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            try:
+                due = values.get("due_at") or values.get("due") or None
+                if due:
+                    due = _when(due, ZoneInfo(self.jobs.settings().timezone)).astimezone(UTC).isoformat()
+                if not values["title"]:
+                    raise Invalid("empty title")
+                self.jobs.quiet.create(
+                    "task", {"title": values["title"], "notes": values.get("notes", ""), "due_at": due}
+                )
+                created += 1
+            except (ServiceError, ValueError) as exc:
+                problems.append(f"row {i}: {exc}")
+            ctx.progress(i / len(rows), f"{i} of {len(rows)} rows")
+        self.jobs.hooks.emit("import.done", {"id": ctx.job["id"], "created_tasks": created})
+        return {"created_tasks": created, "skipped": len(problems), "problems": problems[:10]}
+'@
+#<<<<< END STEP 4.14 <<<<< copy up to the line above
+You should see:    wrote src/assistant/uploads.py
+
+--- STEP 4.15: tests/test_api_jobs.py - NEW, 159 lines. the M4 routes in-process (no network), incl. both live streams
+#>>>>> BEGIN STEP 4.15 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_api_jobs.py' @'
+"""M4 API routes in-process (no network): jobs, queue, schedules, uploads, cache header, live streams."""
+
+import hashlib
+import json
+import threading
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+
+from assistant import api
+from assistant.feed import Feed
+from assistant.jobs import JobSystem
+from assistant.observe import OBSERVER
+from assistant.services import Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+from assistant.uploads import Uploads
+
+H = {"Authorization": "Bearer test-token-123"}
+
+
+class FakeHooks:
+    def emit(self, event, record):
+        return None
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    s = Settings(
+        data_dir=tmp_path / "data",
+        api_token=Secret("test-token-123"),
+        max_request_bytes=4096,
+        rate_limit_per_minute=10_000,
+        timezone="Europe/London",
+    )
+    s.data_dir.mkdir(parents=True)
+    store = Store.open(s.data_dir)
+    js = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    Uploads(js)
+    client = TestClient(
+        api.create_app(Services(store, lambda: s, FakeHooks()), lambda: s, js), raise_server_exceptions=False
+    )
+    yield client, js
+    js.stop(1)
+    js.store.close()
+    store.close()
+
+
+def events(text):
+    return [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: ")]
+
+
+def test_jobs_need_the_token_and_explain_themselves(ctx):
+    c, js = ctx
+    assert c.get("/v1/jobs").status_code == 401
+    r = c.post("/v1/jobs", json={"kind": "selftest", "payload": {"seconds": 0}, "priority": 2}, headers=H)
+    assert r.status_code == 201 and r.json()["status"] == "queued" and r.json()["why"] == "about to start"
+    job_id = r.json()["id"]
+    assert c.post("/v1/jobs", json={"kind": "reminder"}, headers=H).status_code == 422  # only by schedule
+    assert c.post("/v1/jobs", json={"kind": "selftest", "priority": 11}, headers=H).status_code == 422
+    assert c.get("/v1/queue", headers=H).json()["counts"] == {"queued": 1}
+    assert c.post("/v1/queue/selftest/pause", headers=H).json()["paused"] == ["selftest"]
+    assert "paused" in c.get(f"/v1/jobs/{job_id}", headers=H).json()["why"]
+    c.post("/v1/queue/selftest/resume", headers=H)
+    js.run_next()
+    assert c.get(f"/v1/jobs/{job_id}", headers=H).json()["status"] == "done"
+    assert c.post(f"/v1/jobs/{job_id}/cancel", headers=H).status_code == 409
+    assert c.get("/v1/jobs/nope", headers=H).status_code == 404
+    later = c.post("/v1/jobs", json={"kind": "cleanup", "delay_seconds": 3600}, headers=H).json()
+    assert "waiting until" in later["why"]
+    assert c.post(f"/v1/jobs/{later['id']}/cancel", headers=H).json()["status"] == "cancelled"
+    assert c.post(f"/v1/jobs/{later['id']}/retry", headers=H).json()["status"] == "queued"
+
+
+def test_schedules_over_http(ctx):
+    c, _ = ctx
+    body = {"kind": "briefing", "at": "2030-01-01T07:00", "repeat": {"freq": "daily"}}
+    r = c.post("/v1/schedules", json=body, headers=H)
+    assert r.status_code == 201 and r.json()["next_run_at"] == "2030-01-01T07:00:00+00:00"
+    assert c.post("/v1/schedules", json={**body, "timezone": "Nowhere/City"}, headers=H).status_code == 422
+    assert c.post("/v1/schedules", json={**body, "kind": "selftest"}, headers=H).status_code == 422
+    assert len(c.get("/v1/schedules", headers=H).json()) == 1
+    assert c.delete(f"/v1/schedules/{r.json()['id']}", headers=H).json() == {"deleted": r.json()["id"]}
+
+
+def test_resumable_upload_over_http(ctx):
+    c, js = ctx
+    data = ("title\n" + "".join(f"Row {i}\n" for i in range(800))).encode()  # bigger than one request (4096)
+    meta = {
+        "filename": "rows.csv",
+        "size": len(data),
+        "content_type": "text/csv",
+        "sha256": hashlib.sha256(data).hexdigest(),
+    }
+    u = c.post("/v1/uploads", json=meta, headers=H).json()
+    assert c.put(f"/v1/uploads/{u['id']}?offset=0", content=data, headers=H).status_code == 413  # too big at once
+    c.put(f"/v1/uploads/{u['id']}?offset=0", content=data[:3000], headers=H)
+    r = c.put(f"/v1/uploads/{u['id']}?offset=0", content=data[:3000], headers=H)  # resent after a break
+    assert r.status_code == 409 and r.json()["error"]["details"] == {"expected_offset": 3000}
+    at = c.get(f"/v1/uploads/{u['id']}", headers=H).json()["received"]
+    while at < len(data):
+        r = c.put(f"/v1/uploads/{u['id']}?offset={at}", content=data[at : at + 3000], headers=H)
+        at = r.json()["received"]
+    assert r.json()["status"] == "importing"
+    js.run_next()
+    assert c.get(f"/v1/uploads/{u['id']}", headers=H).json()["status"] == "imported"
+    assert len(c.get("/v1/tasks", headers=H).json()) == 800
+    bad = c.post("/v1/uploads", json={**meta, "filename": "x.exe"}, headers=H)
+    assert bad.status_code == 422 and bad.json()["error"]["code"] == "invalid_input"
+
+
+def test_calendar_answers_are_cached_until_an_event_changes(ctx):
+    c, _ = ctx
+    q = {"start": "2026-12-01T00:00:00Z", "end": "2026-12-31T00:00:00Z"}
+    assert c.get("/v1/calendar", params=q, headers=H).headers["x-cache"] == "miss"
+    assert c.get("/v1/calendar", params=q, headers=H).headers["x-cache"] == "hit"
+    event = {"title": "Dentist", "start_at": "2026-12-10T09:00:00Z", "end_at": "2026-12-10T10:00:00Z"}
+    c.post("/v1/events", json=event, headers=H)
+    r = c.get("/v1/calendar", params=q, headers=H)
+    assert r.headers["x-cache"] == "miss" and [o["title"] for o in r.json()] == ["Dentist"]  # never stale
+
+
+def test_streamed_answer_arrives_line_by_line_and_is_recorded(ctx, tmp_path):
+    c, _ = ctx
+    OBSERVER.configure(tmp_path / "obs")
+    with OBSERVER.run("serve"):
+        with c.stream("GET", "/v1/stream/demo?lines=5&delay_ms=0", headers=H) as r:
+            assert r.headers["content-type"].startswith("text/event-stream")
+            got = events(r.read().decode())
+    assert [g.get("line") for g in got] == [1, 2, 3, 4, 5, None] and got[-1] == {"done": True, "lines": 5}
+    text = next((tmp_path / "obs").rglob("events.jsonl")).read_text()
+    assert '"stream"' in text and '"complete": true' in text
+
+
+def test_progress_feed_sends_a_snapshot_then_live_changes(ctx):
+    c, js = ctx
+    js.enqueue("selftest", {"seconds": 0})
+    later = threading.Timer(0.5, lambda: js.run_next())
+    later.start()
+    t0 = time.monotonic()
+    r = c.get("/v1/progress?max_events=4&token=test-token-123")  # token in the address, as a browser page sends it
+    later.join()
+    got = events(r.text)
+    assert got[0]["topic"] == "snapshot" and len(got[0]["jobs"]) == 1
+    assert [(g["topic"], g["status"], g["progress"]) for g in got[1:]] == [
+        ("job", "running", 0),
+        ("job", "running", 1.0),
+        ("job", "done", 1.0),
+    ]
+    assert time.monotonic() - t0 < 10
+    assert c.get("/v1/progress?max_events=1&token=wrong").status_code == 401
+
+
+def test_status_page_is_local_only(ctx):
+    c, _ = ctx
+    page = c.get("/status")
+    assert page.status_code == 200 and "EventSource" in page.text
+    assert "http://" not in page.text and "https://" not in page.text  # nothing from the internet
+'@
+#<<<<< END STEP 4.15 <<<<< copy up to the line above
+You should see:    wrote tests/test_api_jobs.py
+
+--- STEP 9: end of part 2 of 3
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 2 OF 3 FINISHED - now run part 3 (M4-instructions-part3-of-3.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 2 OF 3 FINISHED - now run part 3 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M3 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M4-backup-<date> (Step 2).
+
+END OF FILE

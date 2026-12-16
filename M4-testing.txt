@@ -1,0 +1,605 @@
+==============================================================================
+M4-testing.txt - check every Milestone 4 deliverable (background work, streaming, uploads)
+==============================================================================
+Do this AFTER M4 parts 1, 2 and 3 finished with: DONE - M4 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Open the repository in VS Code and open TWO terminals (+ button in the terminal panel).
+    Terminal 1 runs a TEST copy of the service; Terminal 2 runs the checks.
+  - Copy the commands between  >>> PASTE  and  <<< END , paste, press Enter, compare with EXPECT.
+  - Do the checks in order (some use what an earlier check made). They use a separate test folder
+    (your user folder\M4-check), test port 8098 and a test token, so your real data, .env,
+    settings and service are never touched. Your own service may stay running on 8080.
+  - Blocks that start with @' are small Python checks run by the project's own Python
+    (no internet, no proxy). Paste the whole block, from @' to the line ending in  & $py - .
+  - Times, ids and dates differ on your machine; <id>, <date> and similar mark those places.
+
+==============================================================================
+SETUP A - Terminal 2: create the test folder (do this first)
+==============================================================================
+>>> PASTE (Terminal 2)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M4-check"
+Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $d | Out-Null
+Set-Content -Encoding ASCII "$d\call.py" @'
+"""M4 check helper: talks to the TEST service only (no proxy, no internet)."""
+import glob
+import json
+import os
+import socket
+import time
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:" + os.environ["M4PORT"]
+TOKEN = os.environ["M4TOKEN"]
+OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(method, path, body=None, headers=None, token=None, raw=None):
+    h = {"Content-Type": "application/json", **(headers or {})}
+    token = TOKEN if token is None else token
+    if token:
+        h["Authorization"] = "Bearer " + token
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
+    try:
+        r = OPEN.open(req, timeout=30)
+        status, text, hdrs = r.status, r.read().decode(), r.headers
+    except urllib.error.HTTPError as e:
+        status, text, hdrs = e.code, e.read().decode(), e.headers
+    return status, (json.loads(text) if text[:1] in "{[" else text), hdrs
+
+
+def show(label, status, body, hdrs=None, keep=200):
+    if isinstance(body, dict) and "error" in body:
+        body = body["error"]["code"] + ": " + body["error"]["message"]
+    print(f"{label}: {status} {json.dumps(body) if not isinstance(body, str) else body}"[:keep])
+
+
+def job(kind, payload=None, **extra):
+    return call("POST", "/v1/jobs", {"kind": kind, "payload": payload or {}, **extra})[1]
+
+
+def wait(job_id, statuses, seconds=60):
+    end = time.time() + seconds
+    while True:
+        j = call("GET", "/v1/jobs/" + job_id)[1]
+        if j["status"] in statuses or time.time() > end:
+            return j
+        time.sleep(0.3)
+
+
+def stream(path, idle=None):
+    """Yield each 'data:' message of a live stream as it arrives (stops after `idle` quiet seconds)."""
+    sep = "&" if "?" in path else "?"
+    r = OPEN.open(BASE + path + sep + "token=" + TOKEN, timeout=idle or 60)
+    try:
+        while True:
+            try:
+                line = r.readline()
+            except (socket.timeout, TimeoutError):
+                return
+            if not line:
+                return
+            if line.startswith(b"data: "):
+                yield json.loads(line[6:])
+    finally:
+        r.close()
+
+
+def records():
+    """Every observability record of the test service (all its runs)."""
+    found = []
+    pattern = os.path.join(os.environ["M4CHECK"], "data", "observability", "runs", "*", "*", "events.jsonl")
+    for f in glob.glob(pattern):
+        with open(f, encoding="utf-8") as fh:
+            found += [json.loads(line) for line in fh]
+    return found
+'@
+$cfg = "$d\config.toml"
+Set-Content -Encoding ASCII $cfg @("timezone = 'Europe/London'", 'max_background_jobs = 2')
+$env:M4CHECK = $d; $env:M4PORT = "8098"; $env:M4TOKEN = "m4-check-token"
+Write-Host "Test folder ready: $d" -ForegroundColor Green
+<<< END
+
+EXPECT: Test folder ready: C:\Users\<you>\M4-check
+
+==============================================================================
+SETUP B - Terminal 1: start the TEST service (leave it running until CLEAN UP)
+==============================================================================
+>>> PASTE (Terminal 1)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M4-check"
+$env:ASSISTANT_DATA_DIR = "$d\data"
+$env:ASSISTANT_CONFIG_FILE = "$d\config.toml"
+$env:ASSISTANT_ENV_FILE = "$d\none.env"
+$env:ASSISTANT_API_TOKEN = "m4-check-token"
+$env:ASSISTANT_JOB_RETRY_SECONDS = "2"
+$env:ASSISTANT_JOB_MAX_ATTEMPTS = "3"
+$env:PORT = "8098"
+& $py src\main.py
+<<< END
+
+EXPECT (Terminal 1): database ready (version 4) ..., background jobs: up to 2 at once ..., then
+        listening on http://127.0.0.1:8098 (docs: /docs, Ctrl+C to stop) ..., then Application startup complete.
+
+==============================================================================
+CHECK 1 - Endpoints stay responsive while slow work is going on
+==============================================================================
+WHAT IT PROVES: two long background jobs fill both work slots; requests are still answered at once, because jobs run
+in their own threads with their own database connection.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+ids = [job("selftest", {"seconds": 8})["id"] for _ in range(2)]
+time.sleep(1)
+print("background jobs running:", call("GET", "/v1/queue")[1]["running"])
+slowest = 0
+for i in range(20):
+    t = time.perf_counter(); s = call("GET", "/v1/tasks")[0]; slowest = max(slowest, time.perf_counter() - t)
+print("20 requests answered while they run, slowest under 0.5 s:", slowest < 0.5)
+for i in ids:
+    call("POST", "/v1/jobs/" + i + "/cancel")
+'@ | & $py -
+<<< END
+
+EXPECT:
+  background jobs running: 2
+  20 requests answered while they run, slowest under 0.5 s: True
+
+==============================================================================
+CHECK 2 - Output sent bit by bit, and the client can stop it
+==============================================================================
+WHAT IT PROVES: a long answer arrives line by line (watch it appear); a second one is closed after 3 lines and the
+service stops producing it at once (the observability record says how much was sent).
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+for m in stream("/v1/stream/demo?lines=6&delay_ms=400"):
+    print("  arrived:", m, flush=True)
+got = 0
+for m in stream("/v1/stream/demo?lines=1000&delay_ms=200"):
+    got += 1
+    if got == 3:
+        break  # Lena closes the window halfway
+time.sleep(1.5)
+last = [r for r in records() if r["event"] == "stream"][-1]
+print("closed after 3 lines -> stream stopped:", not last["complete"], "| fewer than 10 of its", last["of"], "lines were made:", last["sent"] < 10)
+'@ | & $py -
+<<< END
+
+EXPECT:
+    arrived: {'line': 1, 'of': 6, 'text': 'part 1 of the answer'}
+    arrived: {'line': 2, 'of': 6, 'text': 'part 2 of the answer'}
+    arrived: {'line': 3, 'of': 6, 'text': 'part 3 of the answer'}
+    arrived: {'line': 4, 'of': 6, 'text': 'part 4 of the answer'}
+    arrived: {'line': 5, 'of': 6, 'text': 'part 5 of the answer'}
+    arrived: {'line': 6, 'of': 6, 'text': 'part 6 of the answer'}
+    arrived: {'done': True, 'lines': 6}
+  closed after 3 lines -> stream stopped: True | fewer than 10 of its 1000 lines were made: True
+
+==============================================================================
+CHECK 3 - A job queue that survives restarts, with priorities (and a crash)
+==============================================================================
+WHAT IT PROVES: the most urgent job starts first; a job running when the app is killed (a crash, not Ctrl+C) is picked
+up at the next start and not counted as a failed try; waiting jobs are still there.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+call("POST", "/v1/queue/selftest/pause")
+made = {job("selftest", {"seconds": 1}, priority=p)["id"]: p for p in (7, 0, 3)}
+call("POST", "/v1/queue/selftest/resume")
+done = [wait(i, {"done"}) for i in made]
+print("priorities in the order they started:", [made[j["id"]] for j in sorted(done, key=lambda j: j["started_at"])])
+crash = job("selftest", {"seconds": 40})
+later = job("cleanup", delay_seconds=3600)
+time.sleep(1.5)
+print("long job:", call("GET", "/v1/jobs/" + crash["id"])[1]["status"], "| later job:", later["status"])
+open(os.path.join(os.environ["M4CHECK"], "ids.txt"), "w").write(crash["id"] + " " + later["id"])
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Get-NetTCPConnection -LocalPort 8098 -State Listen | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force }
+Write-Host 'test service killed (like a crash)'
+<<< END
+
+>>> PASTE (Terminal 1)
+& $py src\main.py
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+crash_id, later_id = open(os.path.join(os.environ["M4CHECK"], "ids.txt")).read().split()
+time.sleep(2)
+j = call("GET", "/v1/jobs/" + crash_id)[1]
+print("after the restart, long job:", j["status"], "| tries counted:", j["attempts"], "| errors:", j["errors"])
+print("recovered at start:", sum(r.get("count", 0) for r in records() if r["event"] == "job.recovered"), "job(s)")
+print("later job still waiting:", call("GET", "/v1/jobs/" + later_id)[1]["why"][:13])
+print("cancel the long job:", wait(call("POST", "/v1/jobs/" + crash_id + "/cancel")[1]["id"], {"cancelled"})["status"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  priorities in the order they started: [0, 3, 7]
+  long job: running | later job: queued
+  test service killed (like a crash)
+  after the restart, long job: running | tries counted: 1 | errors: []
+  recovered at start: 1 job(s)
+  later job still waiting: waiting until
+  cancel the long job: cancelled
+
+Terminal 1: after the kill the prompt (PS ...>) comes back; then paste the start line (it is also in
+SETUP B). Terminal 1 shows again: database ready (version 4) ... listening on http://127.0.0.1:8098.
+
+==============================================================================
+CHECK 4 - Failed jobs are retried after waits that get longer, then dealt with (dead)
+==============================================================================
+WHAT IT PROVES: a job that keeps failing is tried job_max_attempts times (3 for this test), waiting job_retry_seconds
+(2) then twice as long; then it is marked dead with every error kept, and can be retried by hand.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+from datetime import datetime
+j = job("selftest", {"seconds": 0, "fail": True, "message": "printer offline"})
+j = wait(j["id"], {"dead"})
+at = [datetime.fromisoformat(e["at"]) for e in j["errors"]]
+print("status:", j["status"], "| tries:", j["attempts"], "| waits between tries (s):", [round((b - a).total_seconds()) for a, b in zip(at, at[1:])])
+print("last error:", j["errors"][-1]["error"])
+print("why:", j["why"][:60], "...")
+print("retry by hand:", call("POST", "/v1/jobs/" + j["id"] + "/retry")[1]["status"])
+print("dead again after its tries:", wait(j["id"], {"dead"})["status"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  status: dead | tries: 3 | waits between tries (s): [2, 4]
+  last error: RuntimeError: printer offline
+  why: failed 3 times, last: RuntimeError: printer offline. Kept so ...
+  retry by hand: queued
+  dead again after its tries: dead
+
+Terminal 1 shows warnings like: job ... (selftest) is dead: RuntimeError: printer offline
+
+==============================================================================
+CHECK 5 - A work limiter: how much runs at once (changes while running)
+==============================================================================
+WHAT IT PROVES: with max_background_jobs = 2 only two jobs run, the others wait and say why; raising it to 3 in
+config.toml (no restart) lets a third start.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+ids = [job("selftest", {"seconds": 10})["id"] for _ in range(4)]
+time.sleep(1.5)
+q = call("GET", "/v1/queue")[1]
+print("running:", q["running"], "of limit", q["limit"])
+print("a waiting job says:", [call("GET", "/v1/jobs/" + i)[1]["why"] for i in ids][-1])
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("timezone = 'Europe/London'", 'max_background_jobs = 3'); Start-Sleep -Seconds 4
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+q = call("GET", "/v1/queue")[1]
+print("after the change - running:", q["running"], "of limit", q["limit"])
+for j in call("GET", "/v1/jobs?status=running")[1] + call("GET", "/v1/jobs?status=queued&kind=selftest")[1]:
+    call("POST", "/v1/jobs/" + j["id"] + "/cancel")
+'@ | & $py -
+<<< END
+
+EXPECT:
+  running: 2 of limit 2
+  a waiting job says: waiting for a free slot: 2 of 2 background jobs are busy
+  after the change - running: 3 of limit 3
+
+Terminal 1 shows: settings applied without restart: max_background_jobs
+
+==============================================================================
+CHECK 6 - Missed while the app was off: run late, drop, or merge (Lena's weekend)
+==============================================================================
+WHAT IT PROVES: the rule of every kind is in docs\jobs-rules.md; the tests replay a weekend with the laptop shut
+(a test clock, so no waiting): 3 briefings merged into one, 3 reminders run late, 3 alerts dropped
+with the reason kept; an alert at most 15 minutes late still runs.
+
+>>> PASTE (Terminal 2)
+Select-String -Path docs\jobs-rules.md -Pattern '^\| (reminder|alert|briefing|cleanup) '
+& $py -m pytest tests\test_jobs.py -vv -k "weekend or within_15"
+<<< END
+
+EXPECT:
+  docs\jobs-rules.md:13:| reminder | schedule | 1 | runs late, marked `late` (still worth knowing) |
+  docs\jobs-rules.md:14:| alert | schedule | 1 | runs if at most 15 minutes late, otherwise **dropped** with the reason kept |
+  docs\jobs-rules.md:15:| briefing | schedule or by hand | 3 | **merged**: one briefing for the newest day, saying how many were missed |
+  docs\jobs-rules.md:16:| cleanup | schedule or by hand | 8 | merged: one clean-up is enough |
+  tests/test_jobs.py::test_lenas_weekend_off_missed_runs_follow_their_rules PASSED
+  tests/test_jobs.py::test_alert_within_15_minutes_still_runs PASSED
+  2 passed, 10 deselected in <time>
+
+==============================================================================
+CHECK 7 - Scheduled one-off and repeating jobs: reminders and a daily briefing, time zones
+==============================================================================
+WHAT IT PROVES: a one-off reminder fires on time; a briefing collects today's calendar and tasks into a note; a daily
+07:00 briefing in 'local' time follows Lena to India (timezone changed in config.toml, no restart);
+the same clock time across a clock change is proven by a test.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+at = (datetime.now(UTC) + timedelta(seconds=6)).strftime("%Y-%m-%dT%H:%M:%S")
+s, r, _ = call("POST", "/v1/schedules", {"kind": "reminder", "at": at, "timezone": "UTC", "payload": {"text": "call the plumber"}})
+print("one-off reminder:", s)
+today = datetime.now(ZoneInfo("Europe/London")).replace(hour=9, minute=0, second=0, microsecond=0)
+call("POST", "/v1/events", {"title": "Team stand-up", "start_at": today.isoformat(), "end_at": (today + timedelta(minutes=30)).isoformat()})
+call("POST", "/v1/tasks", {"title": "Send the report", "due_at": today.isoformat()})
+time.sleep(10)
+rem = call("GET", "/v1/jobs?kind=reminder")[1][0]
+print("reminder job:", rem["status"], "| late:", rem["result"]["late"])
+b = wait(job("briefing")["id"], {"done", "dead"})
+note = call("GET", "/v1/notes/" + b["result"]["note_id"])[1]
+print(note["body"].split(chr(10), 1)[1])
+s, d, _ = call("POST", "/v1/schedules", {"kind": "briefing", "at": "2030-01-07T07:00", "repeat": {"freq": "daily"}})
+print("daily briefing:", s, "| next run, London:", datetime.fromisoformat(d["next_run_at"]).astimezone(ZoneInfo("Europe/London")).strftime("%H:%M"))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("timezone = 'Asia/Kolkata'", 'max_background_jobs = 3'); Start-Sleep -Seconds 4
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+from datetime import datetime
+from zoneinfo import ZoneInfo
+d = [x for x in call("GET", "/v1/schedules")[1] if x["kind"] == "briefing"][0]
+print("after flying to India, next run in India:", datetime.fromisoformat(d["next_run_at"]).astimezone(ZoneInfo("Asia/Kolkata")).strftime("%H:%M"))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_jobs.py -vv -k "daylight or timezone_changes"
+<<< END
+
+EXPECT:
+  one-off reminder: 201
+  reminder job: done | late: False
+
+  Calendar:
+  - 09:00-09:30 Team stand-up
+
+  Tasks due:
+  - Send the report
+  daily briefing: 201 | next run, London: 07:00
+  after flying to India, next run in India: 07:00
+  tests/test_jobs.py::test_local_schedules_follow_the_user_when_the_timezone_changes PASSED
+  tests/test_jobs.py::test_schedules_keep_local_time_across_daylight_saving PASSED
+  2 passed, 10 deselected in <time>
+
+Terminal 1 shows: reminder: call the plumber   and   settings applied without restart: timezone
+
+==============================================================================
+CHECK 8 - Uploads that resume after a break, are checked for safety, and long imports you can cancel
+==============================================================================
+WHAT IT PROVES: a file sent in pieces survives a broken connection (wrong offset -> 409 with the right one, then
+continue); a program renamed to .txt and a fake picture are refused; a 20,000-row import can be
+cancelled while you keep working, keeping what was already imported.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+import hashlib
+def start(name, data, kind):
+    return call("POST", "/v1/uploads", {"filename": name, "size": len(data), "content_type": kind, "sha256": hashlib.sha256(data).hexdigest()})[1]
+data = ("title,due_at" + chr(10) + "".join(f"Unpack box {i},2030-01-0{i % 9 + 1}" + chr(10) for i in range(1, 301))).encode()
+u = start("moving.csv", data, "text/csv")
+call("PUT", f"/v1/uploads/{u['id']}?offset=0", raw=data[:4000])
+show("connection broke, piece sent again", *call("PUT", f"/v1/uploads/{u['id']}?offset=0", raw=data[:4000]))
+at = call("GET", "/v1/uploads/" + u["id"])[1]["received"]
+print("the service has", at, "bytes; continuing from there")
+while at < len(data):
+    s, u2, _ = call("PUT", f"/v1/uploads/{u['id']}?offset={at}", raw=data[at:at + 4000]); at = u2["received"]
+wait(u2["job_id"], {"done"})
+print("upload:", call("GET", "/v1/uploads/" + u["id"])[1]["status"], "| tasks created:", len([t for t in call("GET", "/v1/tasks")[1] if t["title"].startswith("Unpack")]))
+for name, body, kind in [("invoice.txt", b"MZ" + bytes(200), "text/plain"), ("holiday.png", b"GIF89a" + bytes(200), "image/png")]:
+    v = start(name, body, kind)
+    show("  " + name, *call("PUT", f"/v1/uploads/{v['id']}?offset=0", raw=body))
+big = ("title" + chr(10) + "".join(f"Old contact {i}" + chr(10) for i in range(20000))).encode()
+v = start("contacts.csv", big, "text/csv")
+call("PUT", f"/v1/uploads/{v['id']}?offset=0", raw=big)
+time.sleep(1.5)
+t = time.perf_counter(); call("GET", "/v1/queue")
+print("still answering while it imports:", time.perf_counter() - t < 0.5)
+call("DELETE", "/v1/uploads/" + v["id"])
+j = wait(call("GET", "/v1/uploads/" + v["id"])[1]["job_id"], {"cancelled", "done"})
+kept = len([t for t in call("GET", "/v1/tasks")[1] if t["title"].startswith("Old contact")])
+print("import:", j["status"], "| some rows imported and kept:", 0 < kept < 20000, "| why says so:", f"the {kept} tasks already created are kept" in j["why"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  connection broke, piece sent again: 409 conflict: expected offset 4000: that is how many bytes have arrived
+  the service has 4000 bytes; continuing from there
+  upload: imported | tasks created: 300
+    invoice.txt: 422 invalid_input: this looks like a program or an archive, not a .txt file, so it was refused
+    holiday.png: 422 invalid_input: this is not a real .png file: its content does not match its name
+  still answering while it imports: True
+  import: cancelled | some rows imported and kept: True | why says so: True
+
+==============================================================================
+CHECK 9 - One live progress feed for many things at once (and the status screen)
+==============================================================================
+WHAT IT PROVES: a single stream carries a snapshot and then updates of jobs and uploads together, live.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+import threading
+seen = []
+reader = threading.Thread(target=lambda: seen.extend(stream("/v1/progress", idle=4)))
+reader.start(); time.sleep(1)
+job("selftest", {"seconds": 1})
+call("POST", "/v1/uploads", {"filename": "a.txt", "size": 5, "content_type": "text/plain"})
+reader.join()
+print("first message:", seen[0]["topic"])
+print("topics on the one feed:", sorted({m["topic"] for m in seen[1:]}))
+steps = [m["status"] for m in seen if m["topic"] == "job" and m.get("kind") == "selftest"]
+print("job went:", [x for i, x in enumerate(steps) if i == 0 or x != steps[i - 1]])
+print("upload:", [m["status"] for m in seen if m["topic"] == "upload"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  first message: snapshot
+  topics on the one feed: ['job', 'upload']
+  job went: ['queued', 'running', 'done']
+  upload: ['receiving']
+
+Then open http://127.0.0.1:8098/status in your browser, paste  m4-check-token , click Connect:
+it says connected and lists the jobs of the checks above with their status and why.
+
+==============================================================================
+CHECK 10 - Caching where it helps, never showing out-of-date information
+==============================================================================
+WHAT IT PROVES: the calendar answer is reused (X-Cache: hit) only until any event changes; then it is worked out again.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+q = "/v1/calendar?start=2031-03-01T00:00:00Z&end=2031-04-01T00:00:00Z"
+print("first:", call("GET", q)[2]["X-Cache"], "| again:", call("GET", q)[2]["X-Cache"])
+call("POST", "/v1/events", {"title": "Dentist", "start_at": "2031-03-05T09:00:00Z", "end_at": "2031-03-05T09:30:00Z"})
+s, occ, h = call("GET", q)
+print("after adding an event:", h["X-Cache"], [o["title"] for o in occ])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  first: miss | again: hit
+  after adding an event: miss ['Dentist']
+
+==============================================================================
+CHECK 11 - Job and queue observability through the same system
+==============================================================================
+WHAT IT PROVES: job starts (with how long they waited), retries, completions, failures, cancels and restarts are
+recorded in the M1 observability files, next to the request records.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+rec = records()
+names = sorted({r["event"] for r in rec})
+print([n for n in names if n.startswith(("job.", "upload.")) or n in ("stream", "cache")])
+s = [r for r in rec if r["event"] == "job.started"][-1]
+print("a job.started record has:", sorted(k for k in s if k in ("run_id", "time", "job_id", "kind", "attempt", "waited_ms")))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  ['cache', 'job.cancelled', 'job.dead', 'job.done', 'job.queued', 'job.recovered', 'job.retry', 'job.started', 'stream', 'upload.checked', 'upload.rejected']
+  a job.started record has: ['attempt', 'job_id', 'kind', 'run_id', 'time', 'waited_ms']
+
+==============================================================================
+CHECK 12 - Tests that need no network (and nothing older broke)
+==============================================================================
+WHAT IT PROVES: the M4 tests run in-process with a test clock; all M1-M4 tests pass together.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_jobs.py tests\test_uploads.py tests\test_api_jobs.py
+& $py -m pytest
+<<< END
+
+EXPECT:
+  30 passed in <time>
+  125 passed in <time>
+
+==============================================================================
+CHECK 13 - Stretch: pausing parts of the queue, and seeing why a job waits or was dropped
+==============================================================================
+WHAT IT PROVES: pausing one kind holds its jobs (others keep running); every job says why it waits or what happened.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M4CHECK"]); from call import *
+call("POST", "/v1/queue/cleanup/pause")
+c = job("cleanup"); time.sleep(1.5)
+print("paused kind:", call("GET", "/v1/jobs/" + c["id"])[1]["why"])
+print("other kinds still run:", wait(job("selftest", {"seconds": 0})["id"], {"done"})["status"])
+call("POST", "/v1/queue/cleanup/resume")
+print("after resume:", wait(c["id"], {"done"})["status"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  paused kind: waiting: the queue for cleanup jobs is paused
+  other kinds still run: done
+  after resume: done
+
+A dropped job's why (from the weekend test) reads like: due ... but 2639 minutes late (the app was off);
+alert jobs are dropped when more than 15 minutes late. Not done: moving heavy steps to another process
+(see docs\gap-log.md row 34).
+
+==============================================================================
+CHECK 14 - The M4 plan
+==============================================================================
+WHAT IT PROVES: the one-page plan exists: risks, assumptions, what the brief did not say, done-when.
+
+>>> PASTE (Terminal 2)
+Get-Content docs\M4-plan.md | Select-String '^## '
+<<< END
+
+EXPECT:
+  ## Risks
+  ## Assumptions
+  ## Not clear from the brief (decided, see gap-log.md rows 26-34)
+  ## Done when
+
+==============================================================================
+CLEAN UP
+==============================================================================
+Terminal 1: press Ctrl+C (the test service stops with: stopped), then:
+>>> PASTE (Terminal 1)
+Remove-Item Env:ASSISTANT_DATA_DIR, Env:ASSISTANT_CONFIG_FILE, Env:ASSISTANT_ENV_FILE, Env:ASSISTANT_API_TOKEN, Env:ASSISTANT_JOB_RETRY_SECONDS, Env:ASSISTANT_JOB_MAX_ATTEMPTS, Env:PORT
+<<< END
+
+>>> PASTE (Terminal 2)
+Remove-Item Env:M4CHECK, Env:M4PORT, Env:M4TOKEN
+Remove-Item -Recurse -Force "$HOME\M4-check"
+git status
+<<< END
+
+EXPECT: git status lists only project files (the test folder was outside the repository).
+
+==============================================================================
+QUICK SUMMARY - which check proves which M4 deliverable (PDF pages 7-8)
+==============================================================================
+  Endpoints that stay responsive while slow work is going on ......... CHECK 1
+  Output sent bit by bit, the client can stop it ..................... CHECK 2
+  Job queue that survives restarts, with priorities .................. CHECK 3
+  Retries with growing waits; jobs that keep failing (dead) .......... CHECK 4
+  Work limiter: how much runs at once ................................ CHECK 5
+  Missed work: run late / dropped / merged, per kind ................. CHECK 6
+  One-off and repeating schedules, reminders, daily briefing, zones .. CHECK 7
+  Resumable uploads, safety checks, cancellable long imports ......... CHECK 8
+  A single live progress feed for many things ........................ CHECK 9
+  Caching without out-of-date answers ................................ CHECK 10
+  Job and queue observability ........................................ CHECK 11
+  Tests that need no network ......................................... CHECK 12
+  Stretch: pause/resume parts of the queue, why delayed or dropped ... CHECK 13
+  One-page plan ("Before you code") .................................. CHECK 14
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE

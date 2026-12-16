@@ -1,0 +1,519 @@
+==============================================================================
+M4-instructions-part3-of-3.txt
+M4 - background work - job queue, work limiter, schedules (reminders, daily briefing), resumable uploads, live progress feed, streaming, cache  |  PART 3 OF 3
+==============================================================================
+Upgrades the project from M3 to M4. This part contains: Steps 0-7.2, 2 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M4-instructions-part3-of-3.txt.
+  2. In VS Code open the repository (on your milestone-4 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M4-instructions-part3-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.16: tests/test_jobs.py - NEW, 233 lines. queue order, limiter, retries, dead jobs, cancel, pause, restarts, Lena's weekend
+#>>>>> BEGIN STEP 4.16 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_jobs.py' @'
+"""Background jobs and schedules (M4): order, limits, retries, dead jobs, cancel, pause, restarts, missed runs."""
+
+import json
+import threading
+import time
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from assistant import retention
+from assistant.feed import Feed
+from assistant.jobs import JobSystem
+from assistant.observe import OBSERVER
+from assistant.services import Conflict, Invalid
+from assistant.settings import Settings
+
+
+class FakeHooks:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event, record):
+        self.events.append((event, record))
+
+
+@pytest.fixture
+def system(tmp_path):
+    box = {
+        "s": Settings(data_dir=tmp_path / "data", timezone="Europe/London", job_retry_seconds=10, job_max_attempts=3),
+        "now": datetime(2026, 12, 18, 18, 0, tzinfo=UTC),
+    }
+    box["s"].data_dir.mkdir(parents=True)
+    hooks = FakeHooks()
+    js = JobSystem(box["s"].data_dir, lambda: box["s"], hooks, Feed(), clock=lambda: box["now"])
+    yield js, box, hooks
+    js.stop(1)
+    js.store.close()
+
+
+def run_all(js):
+    done = []
+    while job := js.run_next():
+        done.append(job["id"])
+    return done
+
+
+def test_most_urgent_ready_job_runs_first(system):
+    js, _, _ = system
+    low = js.enqueue("selftest", {"seconds": 0}, priority=7)
+    high = js.enqueue("selftest", {"seconds": 0}, priority=0)
+    assert run_all(js) == [high["id"], low["id"]]
+    assert js.get(low["id"])["status"] == "done" and js.get(low["id"])["progress"] == 1
+
+
+def test_failures_retry_with_growing_waits_then_dead_and_visible(system):
+    js, box, hooks = system
+    job = js.enqueue("selftest", {"seconds": 0, "fail": True, "message": "disk full"})
+    waits = []
+    for _ in range(3):
+        before = box["now"]
+        assert js.run_next()["id"] == job["id"]
+        now = js.get(job["id"])
+        if now["status"] == "queued":
+            waits.append((datetime.fromisoformat(now["run_after"]) - before).total_seconds())
+            assert js.run_next() is None and "waiting until" in now["why"]  # not ready yet
+            box["now"] = datetime.fromisoformat(now["run_after"])
+    assert waits == [10, 20]  # job_retry_seconds, then twice as long
+    dead = js.get(job["id"])
+    assert dead["status"] == "dead" and len(dead["errors"]) == 3 and "disk full" in dead["errors"][-1]["error"]
+    assert "retry it with POST" in dead["why"]
+    assert hooks.events[-1][0] == "job.dead" and hooks.events[-1][1]["id"] == job["id"]
+    again = js.retry(job["id"])
+    assert again["status"] == "queued" and again["attempts"] == 0
+    with pytest.raises(Conflict):
+        js.retry(js.enqueue("selftest")["id"])  # a waiting job cannot be "retried"
+
+
+def test_cancel_waiting_and_running_jobs(system):
+    js, _, _ = system
+    waiting = js.enqueue("selftest", {"seconds": 0}, run_after=datetime(2030, 1, 1, tzinfo=UTC))
+    assert js.cancel(waiting["id"])["status"] == "cancelled"
+    long = js.enqueue("selftest", {"seconds": 30})
+    worker = threading.Thread(target=js.run_next)
+    worker.start()
+    deadline = time.monotonic() + 5
+    while js.get(long["id"])["status"] != "running" and time.monotonic() < deadline:
+        time.sleep(0.02)
+    js.cancel(long["id"])
+    worker.join(5)
+    assert not worker.is_alive(), "a cancelled job must stop at its next check"
+    assert js.get(long["id"])["status"] == "cancelled"
+    with pytest.raises(Conflict):
+        js.cancel(long["id"])
+
+
+def test_paused_kind_waits_and_says_why(system):
+    js, _, _ = system
+    job = js.enqueue("cleanup")
+    js.pause("cleanup")
+    assert js.run_next() is None and "paused" in js.get(job["id"])["why"]
+    assert js.stats()["paused"] == ["cleanup"]
+    js.pause("cleanup", False)
+    assert run_all(js) == [job["id"]]
+
+
+def test_unknown_kinds_and_bad_priorities_are_refused(system):
+    js, _, _ = system
+    with pytest.raises(Invalid):
+        js.enqueue("format-disk")
+    with pytest.raises(Invalid):
+        js.enqueue("selftest", priority=12)
+
+
+def test_limit_on_parallel_jobs_and_restart_picks_up_interrupted_work(tmp_path):
+    s = Settings(data_dir=tmp_path / "data", max_background_jobs=2)
+    s.data_dir.mkdir(parents=True)
+    first = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    interrupted = first.enqueue("selftest", {"seconds": 0.1})
+    first._claim()  # it was running when the app stopped (nothing finished it)
+    for _ in range(4):
+        first.enqueue("selftest", {"seconds": 0.3})
+    first.store.close()
+
+    second = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())  # the app starts again
+    OBSERVER.configure(tmp_path / "obs")
+    with OBSERVER.run("serve"):
+        second.start()
+        busy, deadline = [], time.monotonic() + 10
+        while time.monotonic() < deadline and len(second.list(status="done")) < 5:
+            busy.append(sum(t.is_alive() for t in list(second.running.values())))
+            waiting = second.list(status="queued")
+            if waiting and len(second.running) >= 2:
+                assert "waiting for a free slot" in second.explain(waiting[0])
+            time.sleep(0.02)
+        second.stop()
+    assert len(second.list(status="done")) == 5 and max(busy) == 2  # never more than the limit
+    assert second.get(interrupted["id"])["attempts"] == 1  # the interrupted try did not count as a failure
+    text = next((tmp_path / "obs").rglob("events.jsonl")).read_text()
+    assert '"job.recovered"' in text and '"waited_ms"' in text and '"job.done"' in text
+    second.store.close()
+
+
+def test_lenas_weekend_off_missed_runs_follow_their_rules(system):
+    """Friday evening Lena closes the laptop; it stays off until Monday 10:00 (London)."""
+    js, box, hooks = system
+    js.add_schedule("briefing", "2026-12-19T07:00", repeat={"freq": "daily"})
+    js.add_schedule("reminder", "2026-12-19T09:00", repeat={"freq": "daily"}, payload={"text": "water plants"})
+    js.add_schedule("alert", "2026-12-19T08:00", repeat={"freq": "daily"}, payload={"text": "leave for the train"})
+    js.services.create(
+        "event", {"title": "Dentist", "start_at": "2026-12-21T15:00:00+00:00", "end_at": "2026-12-21T15:30:00+00:00"}
+    )
+    js.services.create("task", {"title": "Pay rent", "due_at": "2026-12-19T12:00:00+00:00"})
+    js.services.create("task", {"title": "Send report", "due_at": "2026-12-21T17:00:00+00:00"})
+    js.services.create("task", {"title": "Next week", "due_at": "2026-12-28T09:00:00+00:00"})
+    done = js.services.create("task", {"title": "Already done", "due_at": "2026-12-20T09:00:00+00:00"})
+    js.services.update("task", done["id"], done["version"], {"status": "done"})
+    box["now"] = datetime(2026, 12, 21, 10, 0, tzinfo=UTC)  # Monday 10:00 in London (winter: UTC+0)
+    js.tick()
+    jobs = js.list()
+    briefings = [j for j in jobs if j["kind"] == "briefing"]
+    assert len(briefings) == 1 and briefings[0]["payload"]["merged"] == 3  # Sat, Sun, Mon merged into one
+    reminders = [j for j in jobs if j["kind"] == "reminder"]
+    assert len(reminders) == 3 and all(r["payload"]["late"] for r in reminders)  # run late, marked late
+    alerts = [j for j in jobs if j["kind"] == "alert"]
+    assert len(alerts) == 3 and {a["status"] for a in alerts} == {"dropped"}
+    assert "dropped when more than 15 minutes late" in alerts[0]["why"]
+    run_all(js)
+    note = js.store.list("note")[0]
+    assert note["title"] == "Briefing 2026-12-21" and "2 earlier briefings were missed" in note["body"]
+    assert note["body"].endswith("Calendar:\n- 15:00-15:30 Dentist\n\nTasks due:\n- Pay rent (overdue)\n- Send report")
+    assert [e for e, _ in hooks.events].count("reminder.due") == 3
+    js.tick()
+    assert len(js.list()) == 7  # nothing is queued twice
+    sched = {s["kind"]: s for s in js.schedules()}
+    assert sched["alert"]["next_run_at"] == "2026-12-22T08:00:00+00:00"
+
+
+def test_alert_within_15_minutes_still_runs(system):
+    js, box, _ = system
+    js.add_schedule("alert", "2026-12-18T18:30", payload={"text": "leave now"})
+    box["now"] = datetime(2026, 12, 18, 18, 40, tzinfo=UTC)
+    js.tick()
+    (job,) = js.list()
+    assert job["status"] == "queued" and job["payload"]["late"]
+    assert js.schedules()[0]["enabled"] == 0  # a one-off schedule is finished after it ran
+
+
+def test_local_schedules_follow_the_user_when_the_timezone_changes(system):
+    js, box, _ = system
+    sched = js.add_schedule("briefing", "2026-12-19T07:00", repeat={"freq": "daily"})
+    assert sched["next_run_at"] == "2026-12-19T07:00:00+00:00"  # 07:00 in London
+    box["s"] = replace(box["s"], timezone="Asia/Kolkata")  # Lena flies to Bengaluru
+    js.replan()
+    assert js.schedules()[0]["next_run_at"] == "2026-12-19T01:30:00+00:00"  # 07:00 in India
+    fixed = js.add_schedule("reminder", "2026-12-19T09:00", "Europe/London", payload={"text": "call home"})
+    assert fixed["next_run_at"] == "2026-12-19T09:00:00+00:00"  # a fixed zone does not move
+
+
+def test_schedules_keep_local_time_across_daylight_saving(system):
+    js, box, _ = system
+    box["now"] = datetime(2027, 3, 26, 12, 0, tzinfo=UTC)
+    js.add_schedule("briefing", "2027-03-27T07:00", repeat={"freq": "daily"})
+    box["now"] = datetime(2027, 3, 29, 12, 0, tzinfo=UTC)
+    js.tick()
+    (job,) = js.list()
+    assert job["payload"]["merged"] == 3 and job["due_at"] == "2027-03-29T06:00:00+00:00"  # 07:00 BST
+
+
+def test_bad_schedules_are_refused(system):
+    js, _, _ = system
+    for args in [
+        ("briefing", "2026-12-19T07:00", "Mars/Olympus"),
+        ("import", "2026-12-19T07:00"),
+        ("briefing", "2020-01-01T07:00"),
+        ("briefing", "tomorrow"),
+    ]:
+        with pytest.raises(Invalid):
+            js.add_schedule(*args)
+    with pytest.raises(Invalid):
+        js.add_schedule("reminder", "2026-12-19T07:00")  # a reminder needs text
+
+
+def test_old_finished_jobs_are_cleaned_up_but_dead_ones_kept_longer(system):
+    js, box, _ = system
+    done = js.enqueue("selftest", {"seconds": 0})
+    dead = js.enqueue("selftest", {"seconds": 0, "fail": True}, status="dead")
+    run_all(js)
+    box["now"] += timedelta(days=40)  # past trash_days (30), within history_days (365)
+    assert retention.purge(js.store, 30, 365)["job"] == 1
+    assert [j["id"] for j in js.list()] == [dead["id"]]
+    assert json.loads(json.dumps(js.stats()))["counts"] == {"dead": 1}
+    assert done["id"] not in {j["id"] for j in js.list()}
+'@
+#<<<<< END STEP 4.16 <<<<< copy up to the line above
+You should see:    wrote tests/test_jobs.py
+
+--- STEP 4.17: tests/test_uploads.py - NEW, 152 lines. resume after a break, unsafe files refused, import progress and cancel
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_uploads.py' @'
+"""Resumable uploads (M4): resume after a break, safety checks, import job with progress and cancel."""
+
+import hashlib
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+
+import pytest
+
+from assistant.feed import Feed
+from assistant.jobs import JobSystem
+from assistant.services import Conflict, Invalid
+from assistant.settings import Settings
+from assistant.uploads import TooLarge, Uploads, safe_name
+
+
+class FakeHooks:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event, record):
+        self.events.append(event)
+
+
+@pytest.fixture
+def up(tmp_path):
+    box = {
+        "s": Settings(data_dir=tmp_path / "data", max_upload_bytes=1_000_000, timezone="Europe/London"),
+        "now": datetime(2026, 12, 18, 12, 0, tzinfo=UTC),
+    }
+    box["s"].data_dir.mkdir(parents=True)
+    hooks = FakeHooks()
+    js = JobSystem(box["s"].data_dir, lambda: box["s"], hooks, Feed(), clock=lambda: box["now"])
+    yield Uploads(js), js, box, hooks
+    js.store.close()
+
+
+def send(uploads, name, data, kind, piece=40, sha=True):
+    u = uploads.create(name, len(data), kind, hashlib.sha256(data).hexdigest() if sha else None)
+    for at in range(0, len(data), piece):
+        u = uploads.put(u["id"], at, data[at : at + piece])
+    return u
+
+
+def test_csv_upload_resumes_after_a_break_and_becomes_tasks(up):
+    uploads, js, _, hooks = up
+    data = b"title,notes,due_at\nBuy milk,2 litres,2026-12-19T09:00\nPay rent,,\nCall Sam,,2026-12-20\n"
+    u = uploads.create("..\\..\\Weekend tasks.csv", len(data), "text/csv", hashlib.sha256(data).hexdigest())
+    assert u["filename"] == "Weekend tasks.csv"  # folder parts are dropped: no writing outside the uploads folder
+    uploads.put(u["id"], 0, data[:30])
+    with pytest.raises(Conflict) as wrong:  # the connection broke; the client guesses the wrong offset
+        uploads.put(u["id"], 10, data[10:40])
+    assert wrong.value.details == {"expected_offset": 30}
+    assert uploads.get(u["id"])["received"] == 30  # ask how far it got ...
+    u = uploads.put(u["id"], 30, data[30:])  # ... and continue from there
+    assert u["status"] == "importing" and u["job_id"]
+    js.run_next()
+    u = uploads.get(u["id"])
+    job = js.get(u["job_id"])
+    assert u["status"] == "imported" and job["result"]["created_tasks"] == 3
+    tasks = {t["title"]: t for t in js.store.list("task")}
+    assert tasks["Buy milk"]["due_at"] == "2026-12-19T09:00:00+00:00" and tasks["Pay rent"]["due_at"] is None
+    assert "task.created" not in hooks.events and "import.done" in hooks.events
+
+
+def test_text_becomes_a_note_and_pictures_are_kept(up):
+    uploads, js, _, _ = up
+    text = "# Ideas\nGarden " + chr(233) + "t" + chr(233) + "\r\n"  # accents and Windows line ends kept
+    send(uploads, "ideas.md", text.encode(), "text/markdown")
+    png = b"\x89PNG\r\n\x1a\n" + bytes(100)
+    pic = send(uploads, "scan.png", png, "image/png")
+    while js.run_next():
+        pass
+    assert js.store.list("note")[0]["body"] == text
+    assert js.get(uploads.get(pic["id"])["job_id"])["result"]["kept"].endswith("scan.png")
+
+
+@pytest.mark.parametrize(
+    ("name", "data", "kind", "why"),
+    [
+        ("notes.txt", b"MZ\x90\x00 this is really a program", "text/plain", "program or an archive"),
+        ("photo.png", b"GIF89a not a png at all", "image/png", "not a real .png"),
+        ("list.csv", b"title\n\xff\xfe broken", "text/csv", "not a UTF-8"),
+        ("data.json", b"{not json", "application/json", "not valid JSON"),
+        ("report.pdf", b"PK\x03\x04 a zip in disguise", "application/pdf", "program or an archive"),
+    ],
+)
+def test_unsafe_or_mislabelled_files_are_refused_and_deleted(up, name, data, kind, why):
+    uploads, js, _, _ = up
+    with pytest.raises(Invalid, match=why):
+        send(uploads, name, data, kind)
+    (row,) = js.rows("SELECT status, detail FROM uploads")
+    assert row[0] == "rejected" and why in row[1]
+    assert not list((js.data_dir / "uploads").iterdir())  # nothing unsafe is kept
+
+
+def test_damaged_upload_is_detected_by_its_checksum(up):
+    uploads, _, _, _ = up
+    data = b"title\nA\n"
+    u = uploads.create("a.csv", len(data), "text/csv", hashlib.sha256(b"something else").hexdigest())
+    with pytest.raises(Invalid, match="damaged"):
+        uploads.put(u["id"], 0, data)
+
+
+def test_wrong_type_size_or_name_is_refused_before_any_data(up):
+    uploads, _, _, _ = up
+    with pytest.raises(Invalid):
+        uploads.create("setup.exe", 10, "application/octet-stream")
+    with pytest.raises(Invalid):
+        uploads.create("photo.png", 10, "text/plain")  # type and name disagree
+    with pytest.raises(TooLarge):
+        uploads.create("big.txt", 2_000_000, "text/plain")
+    with pytest.raises(Invalid):
+        safe_name("bad<name>.txt")
+    u = uploads.create("a.txt", 3, "text/plain")
+    with pytest.raises(Invalid):
+        uploads.put(u["id"], 0, b"too long")
+
+
+def test_long_import_reports_progress_and_can_be_cancelled(up):
+    uploads, js, _, _ = up
+    rows = "".join(f"Task {i}\n" for i in range(5000))
+    u = send(uploads, "many.csv", ("title\n" + rows).encode(), "text/csv", piece=100_000, sha=False)
+    inbox = js.feed.subscribe()
+    worker = threading.Thread(target=js.run_next)
+    worker.start()
+    deadline = time.monotonic() + 10
+    while len(js.store.list("task")) < 50 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    uploads.cancel(u["id"])
+    worker.join(30)
+    job = js.get(u["job_id"])
+    kept = len(js.store.list("task"))
+    assert (
+        job["status"] == "cancelled" and 0 < kept < 5000 and f"the {kept} tasks already created are kept" in job["why"]
+    )
+    assert uploads.get(u["id"])["status"] == "cancelled"
+    seen = []
+    while not inbox.empty():
+        seen.append(inbox.get())
+    assert any(m["topic"] == "job" and 0 < m.get("progress", 0) < 1 for m in seen)
+
+
+def test_unfinished_uploads_are_forgotten_after_a_day(up):
+    uploads, _, box, _ = up
+    u = uploads.create("a.txt", 10, "text/plain")
+    uploads.put(u["id"], 0, b"12345")
+    box["now"] += timedelta(days=2)
+    assert uploads.forget_unfinished() == 1
+    assert uploads.get(u["id"])["status"] == "expired"
+    with pytest.raises(Conflict):
+        uploads.put(u["id"], 5, b"67890")
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote tests/test_uploads.py
+
+--- STEP 5: prove the 17 files written by M4 are exactly right (your other files are not compared; Step 6 tests that everything works together)
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    'README.md' = '72f6a021b538a6c7e30ad0fb0e2a0b64375f860f3636ffbeea464fe17216dc63'
+    'docs/M4-plan.md' = '6b1d7f61dfe4981c2291e0b18d826c3e8fb0617c432d6c627a0bd6bfbef5fb56'
+    'docs/gap-log.md' = '0df71a195482d7be868f651595cdde968fc4e5588413bc7ee7adb15bb5f53f2a'
+    'docs/jobs-rules.md' = 'b09786d234164cacafd7eee091eb10a53ee74576a75b65d40419c386618fa6f7'
+    'src/assistant/api.py' = 'f8f219383238d503c87b2e3a2dc3ba7d197831c97fe993c70a695da295734133'
+    'src/assistant/api_jobs.py' = '57a1f6b257b4eebdf24dc6578ed6f7bbb96ff45e99438e15aa601ffc3b8141e9'
+    'src/assistant/app.py' = '06506ebd0f0a7c89ace6f1fecac2f6b48065a4c669b0eb683622a01023c108ae'
+    'src/assistant/db.py' = '2431c15d59c2c0db1c06a70944de9cef565e114a253dfd993e5a80a5b9081182'
+    'src/assistant/feed.py' = '1f91d62d20e163e25c75b27edc12ba08cadaf8af1bd001974476e7304a2f159f'
+    'src/assistant/jobs.py' = '6059d4505bbd945fe4e724b4c23eb10ecf8c07a1f4e9f394b0e44748c3cda6ed'
+    'src/assistant/retention.py' = '1f4edab242f0cf4e94c01bbdae9bcea1fb66f397b306a5070f11d34dcd35f052'
+    'src/assistant/services.py' = '060db87c03bb386b2aa36913c6d3409b3f1e7481d339da4c1bfc172fd40bad5f'
+    'src/assistant/settings.py' = '6c10953948854aac216b195a7eb3644d650074b1f755e8617b298c79c740a3a8'
+    'src/assistant/uploads.py' = 'fae387a4759519decbfb706044d7f775368ff5f50107c7989c2444a1ccf55b36'
+    'tests/test_api_jobs.py' = '5682c48d378b4465943b3a624891ca0fdcd39b89e1f89285e9988887ce598a63'
+    'tests/test_jobs.py' = '4394168f5dd49e7763af57d62ed574230ed63c34f22420b43c3287fd1262bba4'
+    'tests/test_uploads.py' = 'ac9b630f30e3de3739ab1983d68335ab1c761026dc82a08792a88ef0f2af59d9'
+}
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 17 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M4 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 125 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M4: background work - job queue, work limiter, schedules (reminders, daily briefing), resumable uploads, live progress feed, streaming, cache"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M3 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M4-backup-<date> (Step 2).
+
+END OF FILE

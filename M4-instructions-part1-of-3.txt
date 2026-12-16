@@ -1,0 +1,1535 @@
+==============================================================================
+M4-instructions-part1-of-3.txt
+M4 - background work - job queue, work limiter, schedules (reminders, daily briefing), resumable uploads, live progress feed, streaming, cache  |  PART 1 OF 3
+==============================================================================
+Upgrades the project from M3 to M4. This part contains: Steps 0-9, 9 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M4-instructions-part1-of-3.txt.
+  2. In VS Code open the repository (on your milestone-4 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M4-instructions-part1-of-3.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: check that M3 is in place (this milestone builds on it)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+if (-not ((Test-Path (Join-Path $global:ProjectRoot 'src\assistant\services.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\api.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\recurrence.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'tests\test_api.py')))) { throw "M3 files are missing. Set up M3 first (or switch to its branch), then run this again." }
+Write-Host "M3 found - OK" -ForegroundColor Green
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: M3 found - OK (green)
+
+--- STEP 2: back up the 8 files this milestone replaces (to your temp folder)
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$dest = Join-Path $env:TEMP ('M4-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+foreach ($f in @('README.md', 'docs/gap-log.md', 'src/assistant/api.py', 'src/assistant/app.py', 'src/assistant/db.py', 'src/assistant/retention.py', 'src/assistant/services.py', 'src/assistant/settings.py')) { $from = Join-Path $global:ProjectRoot $f; if (Test-Path $from) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item $from $to } }
+Write-Host "Backed up to $dest"
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Backed up to ...\AppData\Local\Temp\M4-backup-<date>
+
+--- STEP 3: make sure .venv exists and has the pinned packages (M4 adds no new packages; it uses the M3 ones)
+#>>>>> BEGIN STEP 3 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code and run again." }
+}
+Invoke-Checked 'Installing / checking pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3 <<<<< copy up to the line above
+You should see: Requirement already satisfied: ... lines (nothing new to download), then No broken requirements found.
+
+--- STEP 3.5: create your .env if you do not have one (an existing .env is never touched)
+#>>>>> BEGIN STEP 3.5 >>>>> copy from the line below
+$envFile = Join-Path $global:ProjectRoot '.env'
+if (Test-Path $envFile) { Write-Host ".env already exists - left exactly as it is (your keys are kept)" -ForegroundColor Green } else {
+    [IO.File]::WriteAllText($envFile, @'
+# Your local settings and secrets. This file is ignored by git: it is never committed.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@ + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "created .env (empty key slots - fill them in later)" -ForegroundColor Green
+}
+#<<<<< END STEP 3.5 <<<<< copy up to the line above
+You should see: .env already exists - left exactly as it is   OR   created .env (empty key slots)
+
+--- STEP 4.01: README.md - CHANGED in M4 (replaces the old file), 107 lines. adds the Background work (M4) section and the M4 settings
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Data (M2)
+
+Everything is stored in one SQLite file, `assistant.db`, in the data folder. It is created and upgraded
+automatically (a backup is saved in `backups\` first). Link rules, conflict rules, history and how long
+data is kept are explained in plain terms in `docs/data-rules.md`.
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py db status       # database version and record counts
+.\.venv\Scripts\python.exe src\main.py db migrate 1    # go back to schema version 1 (db migrate = latest)
+.\.venv\Scripts\python.exe src\main.py db retention    # what the next clean-up would remove
+.\.venv\Scripts\python.exe src\main.py db purge        # run the clean-up now
+.\.venv\Scripts\python.exe src\main.py search ghee     # full-text search in notes, tasks, messages
+```
+
+`trash_days` (default 30) and `history_days` (default 365) are settings like the others and change live.
+
+## Local API (M3)
+
+The service (`python src\main.py`) now serves the local API. Open **http://127.0.0.1:8080/docs** to try it in the
+browser: click **Authorize** and paste your token (`ASSISTANT_API_TOKEN` in `.env`). Rules for clients - errors,
+`If-Match`, `Idempotency-Key`, limits, workspaces, repeating events, hooks and versions - are in `docs/api-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/tasks -Headers $h
+```
+
+M3 settings (all change while running): `workspaces` (folders the assistant may touch, e.g.
+`workspaces = ['C:\Users\me\Work']`), `rate_limit_per_minute` (600), `max_request_bytes` (1048576), `hook_command`.
+
+## Background work (M4)
+
+Slow work runs in the background and survives restarts: reminders, a daily briefing, clean-ups and file
+imports. Open **http://127.0.0.1:8080/status** and paste your token to watch everything live. Rules - kinds,
+priorities, retries, dead jobs, missed runs, schedules, uploads, streams and cache - are in `docs/jobs-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+$b = '{"kind": "briefing", "at": "2026-12-21T07:00", "repeat": {"freq": "daily"}}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/schedules -Method Post -Headers $h -Body $b -ContentType "application/json"
+Invoke-RestMethod http://127.0.0.1:8080/v1/jobs -Headers $h
+```
+
+M4 settings (all change while running): `max_background_jobs` (2), `job_max_attempts` (5),
+`job_retry_seconds` (10), `max_upload_bytes` (209715200).
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. The setup
+creates a `.env` in the repository folder if there is none (it never overwrites yours). Put
+your keys there, one per line: `ASSISTANT_API_TOKEN=...` and `ASSISTANT_LLM_API_KEY=...`.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Design: `docs/M1-design-note.md`, `docs/data-rules.md`, `docs/api-rules.md`. Plans and decisions: `docs/M1-plan.md`, `docs/M2-plan.md`, `docs/M3-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.02: docs/M4-plan.md - NEW, 31 lines. the one-page M4 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile 'docs/M4-plan.md' @'
+# M4 plan (written before coding)
+
+**Goal:** slow work (imports, briefings, clean-ups, reminders) runs in the background, survives restarts,
+and never makes the API slow; the user can watch everything on one live feed and stop what they started.
+
+## Risks
+- Background work taking the threads or the database lock that answer the user's requests.
+- Jobs lost or run twice when the app stops in the middle (Ctrl+C, crash, laptop lid closed).
+- A job that keeps failing silently, or retrying so fast that it floods the logs.
+- After a weekend off: five old briefings, a "leave now" alert two days late, a burst of everything at once.
+- A reminder at the wrong hour after travelling to another time zone or a clock change.
+- A large upload restarting from zero on a flaky connection; a file that is not what its name says.
+- A streamed answer still being produced after the user closed the window.
+- A cache showing an old calendar after an event changed.
+
+## Assumptions
+- One user, one machine; jobs run in threads of the same process (no second process needed yet).
+- SQLite (M2) is the queue's storage; each background worker uses its own connection.
+- Server-Sent Events are enough for streaming and the progress feed (one direction, works through
+  plain HTTP, a browser page reads it with EventSource).
+- Times of schedules are local wall-clock times; "local" means the user's current `timezone` setting.
+
+## Not clear from the brief (decided, see gap-log.md rows 26-34)
+- What happens to failing jobs (retried with doubling waits, then "dead": kept, shown, retryable by hand).
+- What "missed" means for each kind (reminders late, alerts dropped after 15 minutes, briefings and
+  clean-ups merged), how many run at once (setting `max_background_jobs`, default 2), what may be uploaded.
+
+## Done when
+- Every deliverable and every scenario step has a passing test that needs no network; all M1-M3 tests still pass.
+- The real service, started and stopped (and killed), keeps its jobs, stays fast under load (measured),
+  stops a stream when the client goes away, and records job starts, waits, retries, completions and failures.
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote docs/M4-plan.md
+
+--- STEP 4.03: docs/gap-log.md - CHANGED in M4 (replaces the old file), 38 lines. adds the M4 decisions (rows 26-34)
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+| 10 | Database tooling | Python's built-in `sqlite3` and a small migration list (up and down) - no ORM or new packages needed |
+| 11 | Delete behaviour | trash first (soft delete); a project's tasks go with it, its notes and events are only unlinked (docs/data-rules.md) |
+| 12 | Two writers on one record | merge changes to different fields; same field -> `ConflictError` with both values, nothing lost |
+| 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
+| 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
+| 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+| 16 | Secrets template | no `.env.example` in git (owner's choice); setup creates a local `.env` with empty key slots if none exists, README lists the keys |
+| 17 | Web framework | FastAPI + uvicorn (pinned); docs page files from `swagger_ui_bundle`, so nothing loads from the internet |
+| 18 | Clashing events | allowed and saved; the answer lists the clashes (people do double-book) |
+| 19 | Out-of-date copy | `If-Match: <version>` required for changes; M2 merge rule for different fields, 409 for the same field |
+| 20 | Retried requests | `Idempotency-Key` on creates, remembered 1 day in SQLite; same key + other body = 422 |
+| 21 | Limits | 1 MiB per request (413), 600 requests per minute per client (429 + Retry-After); both settings |
+| 22 | File boundary | deny by default: only folders in `workspaces`, checked after resolving `..` and links |
+| 23 | Repeat rules | daily/weekly/monthly at the same local time in the event's zone; one-off moves max 30 days |
+| 24 | Baseline GET | `/health` and `/` answer `{"status": "ok"}`; other non-API GETs too, as the baseline did |
+| 25 | Hooks | one `hook_command`, background, 30 s limit, JSON on stdin, no secrets in its environment |
+| 26 | Where the queue lives | SQLite (M2 database, migration 4); each worker thread has its own connection |
+| 27 | Jobs that keep failing | retried after 10, 20, 40 s ... (max 1 h), then "dead": kept, shown, sent to hooks, retry by hand |
+| 28 | How much runs at once | `max_background_jobs` (default 2, live); requests never wait for jobs |
+| 29 | Missed while off | reminders late (marked), alerts dropped after 15 min (reason kept), briefings and clean-ups merged |
+| 30 | Time zone of schedules | `local` follows the `timezone` setting (travel); a named zone stays fixed; same clock time across DST |
+| 31 | Streaming technology | Server-Sent Events (`text/event-stream`), not WebSocket: one direction is all M4 needs |
+| 32 | What may be uploaded | txt, md, csv, json, pdf, png, jpg up to 200 MB; content must match the name; programs/archives refused |
+| 33 | What is cached | only calendar answers, max 5 min, dropped as soon as any event changes |
+| 34 | Stretch | pause/resume per kind and "why" on every job done; moving heavy steps to another process not done (threads suffice so far: slowest request 7 ms with the queue full) |
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.04: docs/jobs-rules.md - NEW, 67 lines. rules for background work: kinds, priorities, retries, dead jobs, missed runs, schedules, uploads, streams, cache
+#>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
+Write-ProjectFile 'docs/jobs-rules.md' @'
+# Background work - rules (M4)
+
+## Jobs
+- Stored in the database (table `jobs`), so they survive restarts. Status: `queued` -> `running` -> `done`,
+  or `dead` (failed every try), `cancelled` (by you) or `dropped` (missed while the app was off, see below).
+- Priority 0 (most urgent) to 9. The most urgent ready job starts first; equal ones in order of arrival.
+- At most `max_background_jobs` (default 2, changes live) run at once, each in its own thread with its own
+  database connection. Requests are answered by other threads, so background work never blocks them.
+- Every job has `why`: why it is waiting (retry wait, paused kind, no free slot) or what happened to it.
+
+| Kind | Started by | Priority | Missed while the app was off |
+|---|---|---|---|
+| reminder | schedule | 1 | runs late, marked `late` (still worth knowing) |
+| alert | schedule | 1 | runs if at most 15 minutes late, otherwise **dropped** with the reason kept |
+| briefing | schedule or by hand | 3 | **merged**: one briefing for the newest day, saying how many were missed |
+| cleanup | schedule or by hand | 8 | merged: one clean-up is enough |
+| import | finished upload | 5 | - (resumes after a restart) |
+| selftest | by hand | 6 | - (diagnostic: waits, reports progress, can fail on purpose) |
+
+## Failures
+- A failed try waits `job_retry_seconds` (10), then 20, 40, ... at most 1 hour before the next try.
+- After `job_max_attempts` (5) tries the job is **dead**: kept with every error (secrets masked), sent to the
+  progress feed and to the hook script as `job.dead`, and retried by hand with `POST /v1/jobs/<id>/retry`.
+  Dead jobs are kept for `history_days`; other finished jobs for `trash_days`.
+
+## Stopping and restarting
+- Ctrl+C: running jobs stop at their next check and go back to the queue ("interrupted when the app stopped").
+- A crash or power cut: jobs found `running` at the next start go back to the queue (`job.recovered`).
+  An interrupted try is never counted as a failure.
+- Cancel (`POST /v1/jobs/<id>/cancel`): a waiting job stops at once; a running one at its next check.
+  A cancelled import keeps what it already imported and says how far it got.
+- Pause a kind (`POST /v1/queue/<kind>/pause`, then `/resume`): new jobs of that kind wait; nothing is lost.
+
+## Schedules
+- `POST /v1/schedules {"kind", "at": "2026-12-21T07:00", "timezone": "local", "repeat": {"freq": "daily"}}`.
+  `at` is a local clock time; `repeat` uses the M3 rules (daily/weekly/monthly, `interval`, `count`, `until`).
+- The time stays the same on the clock: 07:00 stays 07:00 across clock changes. With timezone `local` it also
+  follows you: after changing the `timezone` setting, 07:00 means 07:00 where you are now. A fixed zone
+  (e.g. `Europe/London`) does not move.
+- Every due time is queued once (`last_due_at` is stored), so a restart never queues it again.
+
+## Uploads
+1. `POST /v1/uploads {"filename", "size", "content_type", "sha256"}` (sha256 optional).
+2. `PUT /v1/uploads/<id>?offset=<bytes received>` with the next piece as the raw body (each piece at most
+   `max_request_bytes`). After a break, `GET /v1/uploads/<id>` gives `received`; continue from there.
+   A wrong offset gets 409 with `expected_offset`, so no piece is stored twice.
+3. When complete: size, SHA-256, file signature (PDF/PNG/JPEG) or valid UTF-8 text are checked; programs and
+   archives are always refused. Refused files are deleted, the reason is kept (`status: rejected`).
+4. Accepted: `.txt .md .csv .json .pdf .png .jpg`, up to `max_upload_bytes` (200 MB). A CSV with a `title`
+   column becomes tasks (`notes`, `due_at` optional), `.txt`/`.md` a note, the rest is kept for M6.
+   Unfinished uploads are forgotten after one day.
+
+## Live streams (Server-Sent Events)
+- `GET /v1/stream/demo?lines=20&delay_ms=200`: a long answer sent line by line; closing the connection stops it.
+- `GET /v1/progress`: one feed for everything - first a `snapshot` of current jobs, then every change of jobs,
+  uploads, reminders, alerts and briefings; a keep-alive every 15 s. `max_events=N` ends it after N messages.
+- `http://127.0.0.1:8080/status`: a small local page showing that feed. Streams also accept `?token=`
+  (a browser page cannot send headers to a stream); access logs are off and tokens are masked, so it is not written anywhere.
+
+## Cache
+- Calendar answers (`/v1/calendar`) are reused for at most 5 minutes and only while no event has changed
+  (fingerprint: newest event history entry and their count). Header `X-Cache: hit` or `miss`.
+
+## Observability
+- Recorded through the M1 system: `job.queued`, `job.started` (with `waited_ms`), `job.retry`, `job.done`
+  (with `duration_ms`), `job.dead`, `job.cancelled`, `job.dropped`, `job.recovered`, `upload.checked`,
+  `upload.rejected`, `stream` (lines sent, complete or not), `cache` (hit or miss).
+'@
+#<<<<< END STEP 4.04 <<<<< copy up to the line above
+You should see:    wrote docs/jobs-rules.md
+
+--- STEP 4.05: src/assistant/api.py - CHANGED in M4 (replaces the old file), 423 lines. token also accepted as ?token= for streams; X-Cache header; adds the M4 routes when given
+#>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api.py' @'
+"""Local HTTP API (FastAPI) over the service layer. Rules for clients: docs/api-rules.md.
+
+- /v1/... needs `Authorization: Bearer <api_token>`; /health, / and /docs are open.
+- Every error has the same shape: {"error": {"code", "message", "request_id", "details"}}.
+- Changing or deleting a record needs `If-Match: <version>` (from the record or its ETag header).
+- `Idempotency-Key: <any text>` on a create makes a retried request return the first answer.
+- Request size and rate are limited (settings max_request_bytes, rate_limit_per_minute).
+- Every request is recorded through the observability system with its request id and duration.
+- The interactive docs at /docs are served from local files: nothing is loaded from the internet.
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any, Literal
+
+import swagger_ui_bundle
+from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException
+
+from .observe import OBSERVER
+from .services import ServiceError, Services
+from .settings import Settings
+
+log = logging.getLogger("assistant.api")
+VERSIONS = {"v1": {"status": "current", "sunset": None}}  # see docs/api-rules.md "Versions"
+CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "invalid_input",
+    428: "version_required",
+    429: "rate_limited",
+    503: "not_configured",
+}
+
+
+# ---------------------------------------------------------------------- schemas (create / update / read)
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TaskCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    notes: str = ""
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] = "open"
+    project_id: str | None = None
+
+
+class TaskUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    notes: str | None = None
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] | None = None
+    project_id: str | None = None
+
+
+class Repeat(Strict):
+    freq: Literal["daily", "weekly", "monthly"]
+    interval: int = Field(1, ge=1, le=366)
+    count: int | None = Field(None, ge=1, le=1000)
+    until: AwareDatetime | None = None
+
+
+class EventCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    timezone: str = Field("UTC", description="IANA name, e.g. Europe/London; a series repeats at this local time")
+    location: str = ""
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class EventUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    timezone: str | None = None
+    location: str | None = None
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class NoteCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    body: str = ""
+    tags: list[str] = []
+    project_id: str | None = None
+
+
+class NoteUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    body: str | None = None
+    tags: list[str] | None = None
+    project_id: str | None = None
+
+
+class OccurrenceChange(Strict):
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    cancel: bool = False
+
+
+class FileWrite(Strict):
+    content: str
+
+
+class Read(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    version: int
+    created_at: str
+    updated_at: str
+
+
+# ---------------------------------------------------------------------- errors
+def error(
+    request: Request, status: int, code: str, message: str, details: Any = None, headers: Any = None
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    body = {"error": {"code": code, "message": message, "request_id": request_id, "details": details or {}}}
+    return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
+
+
+def install_errors(app: FastAPI) -> None:
+    @app.exception_handler(ServiceError)
+    async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
+        return error(request, exc.status, exc.code, str(exc), exc.details)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        problems = [{"where": ".".join(str(p) for p in e["loc"]), "problem": e["msg"]} for e in exc.errors()]
+        return error(request, 422, "invalid_input", "the request is not valid", {"problems": problems})
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        return error(
+            request, exc.status_code, CODES.get(exc.status_code, "error"), str(exc.detail), headers=exc.headers
+        )
+
+    @app.exception_handler(Exception)
+    async def crash(request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unexpected error in %s %s", request.method, request.url.path)
+        return error(request, 500, "internal_error", "something went wrong; the log has details under this request id")
+
+
+# ---------------------------------------------------------------------- limits + request observability (ASGI)
+class Guard:
+    """Outermost layer: request id, rate limit, size limit, version headers, one observability entry per request."""
+
+    def __init__(self, app: Any, settings: Callable[[], Settings]) -> None:
+        self.app, self.settings = app, settings
+        self.tokens: dict[str, tuple[float, float]] = {}  # client -> (tokens left, last time)
+        self.lock = threading.Lock()
+
+    def allow(self, client: str, per_minute: int) -> float:
+        """Token bucket: up to per_minute at once, refilled steadily. Returns 0 or seconds to wait."""
+        with self.lock:
+            now = time.monotonic()
+            tokens, last = self.tokens.get(client, (per_minute, now))
+            tokens = min(per_minute, tokens + (now - last) * per_minute / 60)
+            if tokens >= 1:
+                self.tokens[client] = (tokens - 1, now)
+                return 0.0
+            self.tokens[client] = (tokens, now)
+            return (1 - tokens) * 60 / per_minute
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        s, t0, request_id = self.settings(), time.perf_counter(), uuid.uuid4().hex[:16]
+        scope.setdefault("state", {})["request_id"] = request_id
+        path, status = scope["path"], [500]
+        version = VERSIONS.get(path.strip("/").split("/")[0])
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                status[0] = message["status"]
+                extra = [(b"x-request-id", request_id.encode())]
+                if version and version["status"] == "deprecated":
+                    extra += [(b"deprecation", b"true"), (b"sunset", str(version["sunset"]).encode())]
+                message["headers"] = [*message.get("headers", []), *extra]
+            await send(message)
+
+        async def reject(code: int, message: str, headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(
+                {"error": {"code": CODES[code], "message": message, "request_id": request_id, "details": {}}}
+            ).encode()
+            head = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+            head += [(k.encode(), v.encode()) for k, v in (headers or {}).items()]
+            await send_with_headers({"type": "http.response.start", "status": code, "headers": head})
+            await send({"type": "http.response.body", "body": body})
+
+        received = 0
+
+        async def counted_receive() -> Any:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > s.max_request_bytes:
+                raise HTTPException(413, f"request body is larger than {s.max_request_bytes} bytes")
+            return message
+
+        try:
+            length = dict(scope["headers"]).get(b"content-length", b"0")
+            wait = self.allow((scope.get("client") or ("local",))[0], s.rate_limit_per_minute) if version else 0
+            if wait:
+                await reject(
+                    429,
+                    f"more than {s.rate_limit_per_minute} requests per minute; wait and retry",
+                    {"retry-after": str(int(wait) + 1)},
+                )
+            elif not length.isdigit() or int(length) > s.max_request_bytes:
+                await reject(413, f"request body is larger than {s.max_request_bytes} bytes")
+            else:
+                await self.app(scope, counted_receive, send_with_headers)
+        finally:
+            OBSERVER.record(
+                "http.request",
+                status="ok" if status[0] < 500 else "error",
+                duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+                request_id=request_id,
+                method=scope["method"],
+                path=path,
+                http_status=status[0],
+            )
+
+
+# ---------------------------------------------------------------------- app
+def create_app(services: Services, settings: Callable[[], Settings], background: Any = None) -> Any:
+    """background = the M4 job system (jobs, uploads, feed); without it only the M3 routes exist."""
+    app = FastAPI(
+        title="Local Desktop Assistant API",
+        version="1",
+        docs_url=None,
+        redoc_url=None,
+        description="Local API of the assistant. Click Authorize and paste your API token (ASSISTANT_API_TOKEN).",
+    )
+    install_errors(app)
+    bearer = HTTPBearer(auto_error=False)
+    lock = threading.RLock()  # one change at a time: keeps read-check-write and retried requests safe
+
+    def token(request: Request, creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        expected = settings().api_token.value
+        if not expected:
+            raise HTTPException(503, "no API token is set on this machine: put ASSISTANT_API_TOKEN=... in .env")
+        # ?token= is accepted too: a browser page cannot add headers to a live feed (EventSource)
+        supplied = creds.credentials if creds else request.query_params.get("token")
+        if supplied is None or not hmac.compare_digest(supplied.encode(), expected.encode()):
+            raise HTTPException(401, "missing or wrong API token", headers={"WWW-Authenticate": "Bearer"})
+
+    def version_of(if_match: str | None) -> int:
+        text = (if_match or "").strip().removeprefix("W/").strip('"')
+        if not text.isdigit():
+            raise HTTPException(428, "send If-Match: <version> with the version you last read (see the ETag header)")
+        return int(text)
+
+    def reply(data: Any, status: int = 200) -> JSONResponse:
+        headers = {"ETag": f'"{data["version"]}"'} if isinstance(data, dict) and "version" in data else None
+        return JSONResponse(jsonable_encoder(data), status_code=status, headers=headers)
+
+    def once(request: Request, key: str | None, body: Any, run: Callable[[], Any]) -> JSONResponse:
+        """Same Idempotency-Key + same request = the first answer again, without doing it twice."""
+        with lock:
+            if not key:
+                return reply(run(), 201)
+            fingerprint = hashlib.sha256(
+                json.dumps([request.method, request.url.path, jsonable_encoder(body)], sort_keys=True).encode()
+            ).hexdigest()
+            seen = services.store.remembered(key)
+            if seen is not None:
+                if seen["fingerprint"] != fingerprint:
+                    raise HTTPException(422, "this Idempotency-Key was already used for a different request")
+                response = reply(json.loads(seen["body"]), seen["status"])
+                response.headers["Idempotent-Replayed"] = "true"
+                return response
+            response = reply(run(), 201)
+            services.store.remember(key, fingerprint, 201, response.body.decode())
+            return response
+
+    @app.get("/health", include_in_schema=False)
+    @app.get("/", include_in_schema=False)
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.mount("/docs-static", StaticFiles(directory=swagger_ui_bundle.swagger_ui_path), name="docs-static")
+
+    @app.get("/docs", include_in_schema=False)
+    def docs() -> Any:
+        return get_swagger_ui_html(
+            openapi_url="/openapi.json",
+            title="Local Desktop Assistant API",
+            swagger_js_url="/docs-static/swagger-ui-bundle.js",
+            swagger_css_url="/docs-static/swagger-ui.css",
+            swagger_favicon_url="/docs-static/favicon-32x32.png",
+        )
+
+    v1 = APIRouter(prefix="/v1", dependencies=[Depends(token)])
+
+    @v1.get("", tags=["api"])
+    def about() -> dict[str, Any]:
+        return {"version": "v1", **VERSIONS["v1"], "versions": VERSIONS}
+
+    def records(kind: str, path: str, create: type[BaseModel], update: type[BaseModel]) -> None:
+        tag = [path]
+
+        @v1.get(f"/{path}", tags=tag, operation_id=f"list_{path}", response_model=list[Read])
+        def list_all(project_id: str | None = None, status: str | None = None) -> Any:
+            with lock:
+                return services.list(kind, project_id=project_id, **({"status": status} if status else {}))
+
+        @v1.post(f"/{path}", tags=tag, operation_id=f"create_{path}", status_code=201, response_model=Read)
+        def add(body: create, request: Request, idempotency_key: str | None = Header(None)) -> Any:
+            return once(
+                request, idempotency_key, body, lambda: services.create(kind, body.model_dump(exclude_unset=True))
+            )
+
+        @v1.get(f"/{path}/{{record_id}}", tags=tag, operation_id=f"get_{path}", response_model=Read)
+        def one(record_id: str) -> Any:
+            with lock:
+                return reply(services.get(kind, record_id))
+
+        @v1.patch(f"/{path}/{{record_id}}", tags=tag, operation_id=f"update_{path}", response_model=Read)
+        def change(record_id: str, body: update, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return reply(
+                    services.update(kind, record_id, version_of(if_match), body.model_dump(exclude_unset=True))
+                )
+
+        @v1.delete(f"/{path}/{{record_id}}", tags=tag, operation_id=f"delete_{path}")
+        def remove(record_id: str, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return {"moved_to_trash": True, "affected": services.delete(kind, record_id, version_of(if_match))}
+
+        @v1.get(f"/{path}/{{record_id}}/history", tags=tag, operation_id=f"history_{path}")
+        def history(record_id: str) -> Any:
+            with lock:
+                return services.history(kind, record_id)
+
+        @v1.post(f"/{path}/{{record_id}}/restore/{{version}}", tags=tag, operation_id=f"restore_{path}")
+        def restore(record_id: str, version: int) -> Any:
+            with lock:
+                return reply(services.restore_version(kind, record_id, version))
+
+    records("task", "tasks", TaskCreate, TaskUpdate)
+    records("event", "events", EventCreate, EventUpdate)
+    records("note", "notes", NoteCreate, NoteUpdate)
+
+    @v1.get("/calendar", tags=["events"])
+    def calendar(start: AwareDatetime, end: AwareDatetime) -> Any:
+        """Every occurrence between start and end: repeating events expanded, exceptions applied."""
+        with lock:
+            found, hit = services.agenda_cached(start, end)
+        return JSONResponse(jsonable_encoder(found), headers={"X-Cache": "hit" if hit else "miss"})
+
+    @v1.put("/events/{event_id}/occurrences/{occurrence}", tags=["events"])
+    def occurrence(event_id: str, occurrence: str, body: OccurrenceChange, if_match: str | None = Header(None)) -> Any:
+        """Move or cancel ONE occurrence (its original start, from /v1/calendar) of a repeating event."""
+        with lock:
+            return reply(
+                services.change_occurrence(
+                    event_id, occurrence, version_of(if_match), body.start_at, body.end_at, body.cancel
+                )
+            )
+
+    @v1.get("/search", tags=["search"])
+    def search(q: str) -> Any:
+        with lock:
+            return services.search(q)
+
+    @v1.get("/workspaces", tags=["files"])
+    def workspaces() -> Any:
+        return services.workspaces()
+
+    @v1.get("/files/{workspace}", tags=["files"])
+    def read(workspace: str, path: str = "") -> Any:
+        """A folder gives its listing; a file gives its text."""
+        target = services._path(workspace, path)
+        if target.is_dir():
+            return {"folder": path, "items": services.list_files(workspace, path)}
+        return {"file": path, "content": services.read_file(workspace, path)}
+
+    @v1.put("/files/{workspace}", tags=["files"])
+    def write(workspace: str, path: str, body: FileWrite) -> Any:
+        return services.write_file(workspace, path, body.content)
+
+    @v1.delete("/files/{workspace}", tags=["files"])
+    def delete_file(workspace: str, path: str) -> Any:
+        services.delete_file(workspace, path)
+        return {"deleted": path}
+
+    if background is not None:
+        from .api_jobs import install
+
+        install(app, v1, background, settings)
+    app.include_router(v1)
+
+    @app.api_route("/{rest:path}", methods=["GET"], include_in_schema=False)
+    def anything(rest: str) -> Any:
+        if re.match(r"v\d+(/|$)", rest):
+            raise HTTPException(404, f"no such API address: /{rest}")
+        return {"status": "ok"}  # the baseline answered every GET like this; kept for earlier callers
+
+    return Guard(app, settings)
+'@
+#<<<<< END STEP 4.05 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api.py
+
+--- STEP 4.06: src/assistant/api_jobs.py - NEW, 237 lines. M4 routes: jobs, queue, schedules, uploads, streamed answer, progress feed, status page
+#>>>>> BEGIN STEP 4.06 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api_jobs.py' @'
+"""M4 routes: background jobs, the queue, schedules, resumable uploads, and live streams.
+
+Live streams use Server-Sent Events (text/event-stream): one `data: {json}` line per message.
+A browser page cannot add an Authorization header to a stream, so `?token=` is accepted as well.
+- /v1/stream/demo shows a long answer arriving bit by bit; it stops as soon as the client goes away.
+- /v1/progress is the ONE feed for all background work (jobs, uploads, reminders, briefings):
+  first a snapshot of current jobs, then every change as it happens, with a keep-alive every 15 s.
+- /status is a small local page that shows that feed (nothing is loaded from the internet).
+"""
+
+import asyncio
+import json
+import queue
+import time
+from collections.abc import AsyncIterator, Callable
+from datetime import timedelta
+from typing import Any, Literal
+
+from fastapi import APIRouter, FastAPI, Query, Request
+from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .jobs import KINDS, JobSystem
+from .observe import OBSERVER
+from .services import Invalid
+from .settings import Settings
+
+KEEPALIVE = 15  # seconds between keep-alive comments on an idle stream
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class NewJob(Strict):
+    kind: str = Field(examples=["selftest"])
+    payload: dict[str, Any] = Field(default_factory=dict, examples=[{"seconds": 5}])
+    priority: int | None = Field(default=None, ge=0, le=9, description="0 = most urgent ... 9; default by kind")
+    delay_seconds: float = Field(default=0, ge=0, le=7 * 86400, description="start no earlier than this")
+
+
+class NewSchedule(Strict):
+    kind: Literal["reminder", "alert", "briefing", "cleanup"]
+    at: str = Field(description="local date and time of the first run", examples=["2026-12-21T07:00"])
+    timezone: str = Field(default="local", description="IANA name, or 'local' = follow the timezone setting")
+    repeat: dict[str, Any] | None = Field(default=None, examples=[{"freq": "daily"}])
+    payload: dict[str, Any] = Field(default_factory=dict, examples=[{"text": "Leave for the station"}])
+
+
+class NewUpload(Strict):
+    filename: str = Field(examples=["tasks.csv"])
+    size: int = Field(gt=0, description="total size in bytes")
+    content_type: str = Field(examples=["text/csv"])
+    sha256: str | None = Field(default=None, description="optional: checked when the last piece arrives")
+
+
+def sse(data: Any, event: str | None = None) -> bytes:
+    head = f"event: {event}\n" if event else ""
+    return f"{head}data: {json.dumps(data, default=str)}\n\n".encode()
+
+
+def install(app: FastAPI, v1: APIRouter, jobs: JobSystem, settings: Callable[[], Settings]) -> None:
+    uploads, feed = jobs.uploads, jobs.feed
+
+    # ---------------------------------------------------------------- jobs and queue
+    @v1.get("/jobs", tags=["jobs"])
+    def list_jobs(status: str | None = None, kind: str | None = None, limit: int = Query(100, ge=1, le=1000)) -> Any:
+        """Background jobs, newest first. Each has `why`: why it waits, or what happened to it."""
+        return jobs.list(status, kind, limit)
+
+    @v1.post("/jobs", tags=["jobs"], status_code=201)
+    def create_job(body: NewJob) -> Any:
+        """Queue a job by hand (briefing, cleanup or selftest)."""
+        if body.kind in KINDS and not KINDS[body.kind].manual:
+            raise Invalid(f"{body.kind} jobs are started by schedules or uploads, not by hand")
+        after = jobs.clock() + timedelta(seconds=body.delay_seconds)
+        return jobs.enqueue(body.kind, body.payload, body.priority, run_after=after)
+
+    @v1.get("/jobs/{job_id}", tags=["jobs"])
+    def get_job(job_id: str) -> Any:
+        return jobs.get(job_id)
+
+    @v1.post("/jobs/{job_id}/cancel", tags=["jobs"])
+    def cancel_job(job_id: str) -> Any:
+        """A waiting job is cancelled at once; a running one stops at its next check."""
+        return jobs.cancel(job_id)
+
+    @v1.post("/jobs/{job_id}/retry", tags=["jobs"])
+    def retry_job(job_id: str) -> Any:
+        """Run a dead, cancelled or dropped job again, with a fresh number of tries."""
+        return jobs.retry(job_id)
+
+    @v1.get("/queue", tags=["jobs"])
+    def queue_stats() -> Any:
+        """Jobs per status, how many run now, the limit (max_background_jobs) and paused kinds."""
+        return jobs.stats()
+
+    @v1.post("/queue/{kind}/pause", tags=["jobs"])
+    def pause(kind: str) -> Any:
+        """Stop starting new jobs of this kind (running ones finish). They wait, nothing is lost."""
+        return jobs.pause(kind, True)
+
+    @v1.post("/queue/{kind}/resume", tags=["jobs"])
+    def resume(kind: str) -> Any:
+        return jobs.pause(kind, False)
+
+    # ---------------------------------------------------------------- schedules
+    @v1.get("/schedules", tags=["schedules"])
+    def list_schedules() -> Any:
+        return jobs.schedules()
+
+    @v1.post("/schedules", tags=["schedules"], status_code=201)
+    def create_schedule(body: NewSchedule) -> Any:
+        """Reminders, alerts, daily briefings or clean-ups at a local time, once or repeating."""
+        return jobs.add_schedule(body.kind, body.at, body.timezone, body.repeat, body.payload)
+
+    @v1.delete("/schedules/{schedule_id}", tags=["schedules"])
+    def delete_schedule(schedule_id: str) -> Any:
+        jobs.delete_schedule(schedule_id)
+        return {"deleted": schedule_id}
+
+    # ---------------------------------------------------------------- uploads
+    @v1.post("/uploads", tags=["uploads"], status_code=201)
+    def create_upload(body: NewUpload) -> Any:
+        """Start a resumable upload; then PUT the pieces in order."""
+        return uploads.create(body.filename, body.size, body.content_type, body.sha256)
+
+    @v1.get("/uploads/{upload_id}", tags=["uploads"])
+    def get_upload(upload_id: str) -> Any:
+        """How far it got (`received`), and its status: receiving, importing, imported, rejected, ..."""
+        return uploads.get(upload_id)
+
+    @v1.put("/uploads/{upload_id}", tags=["uploads"])
+    async def put_piece(upload_id: str, request: Request, offset: int = Query(ge=0)) -> Any:
+        """Send the next piece as the raw body; offset = bytes already received (see GET)."""
+        data = await request.body()
+        return await asyncio.to_thread(uploads.put, upload_id, offset, data)
+
+    @v1.delete("/uploads/{upload_id}", tags=["uploads"])
+    def cancel_upload(upload_id: str) -> Any:
+        """Cancel while receiving, or stop its import (what was imported is kept)."""
+        return uploads.cancel(upload_id)
+
+    # ---------------------------------------------------------------- live streams
+    @v1.get("/stream/demo", tags=["streams"])
+    async def stream_demo(
+        request: Request, lines: int = Query(20, ge=1, le=10_000), delay_ms: int = Query(200, ge=0, le=10_000)
+    ) -> StreamingResponse:
+        """A long answer sent line by line as it is 'written'. Closing the connection stops it at once."""
+
+        async def produce() -> AsyncIterator[bytes]:
+            sent, t0 = 0, time.perf_counter()
+            try:
+                for i in range(1, lines + 1):
+                    if await request.is_disconnected():
+                        return
+                    yield sse({"line": i, "of": lines, "text": f"part {i} of the answer"})
+                    sent = i
+                    await asyncio.sleep(delay_ms / 1000)
+                yield sse({"done": True, "lines": lines}, "done")
+            finally:
+                OBSERVER.record(
+                    "stream",
+                    name="demo",
+                    sent=sent,
+                    of=lines,
+                    complete=sent == lines,
+                    duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+                )
+
+        return StreamingResponse(produce(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    @v1.get("/progress", tags=["streams"])
+    async def progress(request: Request, max_events: int | None = Query(None, ge=1, le=100_000)) -> StreamingResponse:
+        """Snapshot of current jobs, then every change of jobs, uploads, reminders and briefings, live.
+        max_events ends the stream after that many messages (handy for scripts and tests)."""
+        inbox = feed.subscribe()
+
+        async def produce() -> AsyncIterator[bytes]:
+            count, quiet_since = 0, time.monotonic()
+            try:
+                current = [j for j in jobs.list(limit=200) if j["status"] in ("queued", "running")]
+                yield sse({"topic": "snapshot", "jobs": current, "queue": jobs.stats()}, "snapshot")
+                count += 1
+                while max_events is None or count < max_events:
+                    if await request.is_disconnected():
+                        return
+                    try:
+                        message = inbox.get_nowait()
+                    except queue.Empty:
+                        if time.monotonic() - quiet_since > KEEPALIVE:
+                            yield b": keep-alive\n\n"
+                            quiet_since = time.monotonic()
+                        await asyncio.sleep(0.1)
+                        continue
+                    yield sse(message, message["topic"])
+                    count, quiet_since = count + 1, time.monotonic()
+            finally:
+                feed.unsubscribe(inbox)
+
+        return StreamingResponse(produce(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/status", include_in_schema=False)
+    def status_page() -> HTMLResponse:
+        return HTMLResponse(STATUS_PAGE)
+
+
+STATUS_PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Assistant - background work</title>
+<style>body{font:14px system-ui,sans-serif;margin:2em;max-width:60em}table{border-collapse:collapse;width:100%}
+td,th{border-bottom:1px solid #ddd;padding:4px 6px;text-align:left}#log{white-space:pre-wrap;font:12px monospace;
+background:#f6f6f6;padding:8px;max-height:16em;overflow:auto}.dead,.dropped{color:#b00}.done{color:#070}</style>
+</head><body><h1>Background work</h1>
+<p>API token: <input id="t" type="password" size="40"> <button onclick="go()">Connect</button> <span id="s"></span></p>
+<table><thead><tr><th>Job</th><th>Kind</th><th>Status</th><th>Progress</th><th>Why</th></tr></thead>
+<tbody id="jobs"></tbody></table><h3>Messages</h3><div id="log"></div>
+<script>
+const rows = {}; let src;
+function show(j) {
+  rows[j.id] = Object.assign(rows[j.id] || {}, j); const b = document.getElementById("jobs"); b.textContent = "";
+  for (const r of Object.values(rows)) {
+    const tr = b.insertRow(); tr.className = r.status;
+    for (const v of [r.id.slice(0, 8), r.kind, r.status, Math.round((r.progress || 0) * 100) + "%", r.why || ""])
+      tr.insertCell().textContent = v;
+  }
+}
+function go() {
+  if (src) src.close();
+  src = new EventSource("/v1/progress?token=" + encodeURIComponent(document.getElementById("t").value));
+  src.onopen = () => document.getElementById("s").textContent = "connected";
+  src.onerror = () => document.getElementById("s").textContent = "not connected (wrong token or app stopped)";
+  src.addEventListener("snapshot", e => JSON.parse(e.data).jobs.forEach(show));
+  src.addEventListener("job", e => show(JSON.parse(e.data)));
+  for (const t of ["upload", "reminder", "alert", "briefing", "queue"])
+    src.addEventListener(t, e => {
+      const l = document.getElementById("log"); l.textContent = e.data + "\\n" + l.textContent; });
+}
+</script></body></html>"""
+'@
+#<<<<< END STEP 4.06 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api_jobs.py
+
+--- STEP 4.07: src/assistant/app.py - CHANGED in M4 (replaces the old file), 227 lines. starts and stops the background job system with the service
+#>>>>> BEGIN STEP 4.07 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import db, logs, retention
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import Settings, SettingsError, SettingsManager
+from .store import KINDS, Store
+
+log = logging.getLogger("assistant")
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Refuses a port that another program already uses (Windows would otherwise share it silently)."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_socket(host: str, port: int) -> socket.socket:
+    """Listen on host:port, refusing a port another program uses (Windows would otherwise share it)."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    sock.listen(128)
+    return sock
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    add_secret(settings.api_token.value)
+    add_secret(settings.llm_api_key.value)
+
+
+def _open_store(s: Settings) -> Store:
+    """Open the database (created or upgraded automatically, with a backup first)."""
+    return Store.open(s.data_dir)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        store = _open_store(s)
+        with OBSERVER.step("retention.purge"):
+            removed = retention.purge(store, manager.settings.trash_days, manager.settings.history_days)
+        log.info(
+            "database ready (version %s); clean-up removed: %s", db.current_version(store.conn), removed or "nothing"
+        )
+        try:
+            sock = bind_socket(s.host, s.port)
+        except OSError as exc:
+            log.error(
+                "port %s is already in use by another program (%s). Stop that program or use --set port=9000",
+                s.port,
+                exc,
+            )
+            store.close()
+            return 2
+        import uvicorn  # imported here so the quick commands (config, db, search) start fast
+
+        from .api import create_app
+        from .feed import Feed
+        from .hooks import Hooks
+        from .jobs import JobSystem
+        from .services import Services
+        from .uploads import Uploads
+
+        hooks = Hooks(lambda: manager.settings.hook_command)
+        services = Services(store, lambda: manager.settings, hooks)
+        jobs = JobSystem(s.data_dir, lambda: manager.settings, hooks, Feed())  # background work (M4)
+        uploads = Uploads(jobs)
+        expired = uploads.forget_unfinished()
+        manager.subscribe(lambda new: jobs.replan())  # "local" schedules follow a changed timezone
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(services, lambda: manager.settings, jobs), log_config=None, access_log=False)
+        )
+        jobs.start()
+        log.info("background jobs: up to %s at once; unfinished uploads forgotten: %s", s.max_background_jobs, expired)
+        manager.watch()
+        if not s.api_token.value:
+            log.warning("no API token is set: /v1 answers 503 until you put ASSISTANT_API_TOKEN=... in .env")
+        log.info("listening on http://127.0.0.1:%s (docs: /docs, Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.run(sockets=[sock])
+        except KeyboardInterrupt:  # uvicorn has already shut down cleanly; Ctrl+C is the normal way to stop
+            log.info("stopped")
+        finally:
+            jobs.stop()
+            manager.stop()
+            sock.close()
+            jobs.store.close()
+            store.close()
+    return 0
+
+
+def _db_command(words: list[str], s: Settings) -> int:
+    """db status | db migrate [VERSION] | db retention | db purge | search WORDS..."""
+    OBSERVER.configure(s.data_dir)
+    with OBSERVER.run("search" if words[0] == "search" else " ".join(words[:2])):  # never the search text
+        if words[:2] == ["db", "status"]:
+            conn = db.connect(s.data_dir / "assistant.db")
+            print(
+                f"database : {s.data_dir / 'assistant.db'}\nversion  : {db.current_version(conn)} (latest {db.LATEST})"
+            )
+            if db.current_version(conn) >= 1:
+                for kind, spec in KINDS.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {spec.table} WHERE deleted_at IS NULL").fetchone()[0]
+                    print(f"{kind:13}: {count}")
+            conn.close()
+        elif words[:2] == ["db", "migrate"] and len(words) <= 3:
+            conn = db.connect(s.data_dir / "assistant.db")
+            target = int(words[2]) if len(words) == 3 else db.LATEST
+            steps = db.migrate(conn, target, backup_dir=s.data_dir / "backups")
+            print("\n".join(steps) or f"already at version {target}")
+            conn.close()
+        elif words in (["db", "retention"], ["db", "purge"]):
+            store = _open_store(s)
+            if words[1] == "retention":
+                items = retention.preview(store, s.trash_days, s.history_days)
+                for item in items:
+                    print(f"{item['kind']:13} {item['id']}  - {item['reason']}")
+                print(f"{len(items)} item(s) would be removed by the next clean-up")
+            else:
+                print(f"removed: {retention.purge(store, s.trash_days, s.history_days) or 'nothing'}")
+            store.close()
+        elif words[0] == "search" and len(words) > 1:
+            store = _open_store(s)
+            for hit in store.search(" ".join(words[1:])):
+                print(f"{hit['kind']:8} {hit['record_id']}  {hit['title']}  {hit['snippet']}")
+            store.close()
+        else:
+            return -1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="*",
+        help="serve (default) | config check | config show | runs list | db status | db migrate [VERSION] | "
+        "db retention | db purge | search WORDS",
+    )
+    args = parser.parse_args(argv)
+    words = args.command or ["serve"]
+    command = " ".join(words)
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:10} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    elif words[0] in ("db", "search"):
+        try:
+            if _db_command(words, s) == 0:
+                return 0
+        except (db.DatabaseError, ValueError) as exc:
+            print(f"Database problem: {exc}", file=sys.stderr)
+            return 2
+        parser.error(f"unknown command {command!r}")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+'@
+#<<<<< END STEP 4.07 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.08: src/assistant/db.py - CHANGED in M4 (replaces the old file), 192 lines. adds migration 4: job queue, schedules, uploads, paused queue parts
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/db.py' @'
+"""SQLite database: connection, transactions and versioned schema migrations (up and down).
+
+The schema version lives in PRAGMA user_version. Each migration runs in one transaction, so a
+crash or power cut leaves the database at the old or the new version, never in between.
+A copy of the database is saved in <data_dir>/backups before any version change.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+KEEP_BACKUPS = 5
+_COMMON = "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, deleted_at TEXT"
+
+
+class DatabaseError(RuntimeError):
+    """The database cannot be used as it is; the message says why and what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    up: str
+    down: str
+
+
+MIGRATIONS = [
+    Migration(
+        1,
+        "initial tables",
+        f"""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, {_COMMON});
+CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT, done INTEGER NOT NULL DEFAULT 0, {_COMMON});
+CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', {_COMMON});
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE messages (id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')), content TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL DEFAULT '{{}}', {_COMMON});
+CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at TEXT, {_COMMON});
+CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, op TEXT NOT NULL, data TEXT NOT NULL, changed_at TEXT NOT NULL);
+CREATE INDEX history_record ON history (kind, record_id, version);
+CREATE INDEX tasks_project ON tasks (project_id);
+CREATE INDEX events_project ON events (project_id);
+CREATE INDEX notes_project ON notes (project_id);
+CREATE INDEX messages_conversation ON messages (conversation_id);
+CREATE VIRTUAL TABLE search_index USING fts5(kind UNINDEXED, record_id UNINDEXED, title, body,
+    tokenize = 'unicode61 remove_diacritics 2');
+""",
+        """
+DROP TABLE search_index; DROP TABLE history; DROP TABLE memories; DROP TABLE workflows; DROP TABLE messages;
+DROP TABLE conversations; DROP TABLE notes; DROP TABLE events; DROP TABLE tasks; DROP TABLE projects;
+""",
+    ),
+    Migration(
+        2,
+        "tasks: done flag becomes status (open / done / cancelled), existing data converted",
+        """
+ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled'));
+UPDATE tasks SET status = CASE WHEN done THEN 'done' ELSE 'open' END;
+ALTER TABLE tasks DROP COLUMN done;
+UPDATE history SET data = json_set(json_remove(data, '$.done'), '$.status',
+    CASE WHEN json_extract(data, '$.done') THEN 'done' ELSE 'open' END) WHERE kind = 'task';
+""",
+        """
+ALTER TABLE tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET done = (status = 'done');
+ALTER TABLE tasks DROP COLUMN status;
+UPDATE history SET data = json_set(json_remove(data, '$.status'), '$.done',
+    json_extract(data, '$.status') = 'done') WHERE kind = 'task';
+""",
+    ),
+    Migration(
+        3,
+        "events: time zone, repeat rule and exceptions; remembered request keys (safe retries)",
+        """
+ALTER TABLE events ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+ALTER TABLE events ADD COLUMN recurrence TEXT;
+ALTER TABLE events ADD COLUMN exceptions TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE idempotency (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL);
+""",
+        """
+DROP TABLE idempotency;
+ALTER TABLE events DROP COLUMN exceptions;
+ALTER TABLE events DROP COLUMN recurrence;
+ALTER TABLE events DROP COLUMN timezone;
+UPDATE history SET data = json_remove(data, '$.timezone', '$.recurrence', '$.exceptions') WHERE kind = 'event';
+""",
+    ),
+    Migration(
+        4,
+        "background work: job queue, schedules, resumable uploads, paused queue parts",
+        """
+CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 5, status TEXT NOT NULL
+    CHECK (status IN ('queued', 'running', 'done', 'dead', 'cancelled', 'dropped')),
+    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, run_after TEXT NOT NULL,
+    created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, reason TEXT, errors TEXT NOT NULL DEFAULT '[]',
+    result TEXT, progress REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
+    schedule_id TEXT, due_at TEXT);
+CREATE INDEX jobs_ready ON jobs (status, priority, run_after);
+CREATE TABLE schedules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    start_at TEXT NOT NULL, timezone TEXT NOT NULL, recurrence TEXT, next_run_at TEXT, last_due_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE uploads (id TEXT PRIMARY KEY, filename TEXT NOT NULL, size INTEGER NOT NULL,
+    content_type TEXT NOT NULL, sha256 TEXT, received INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+    detail TEXT, job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE queue_paused (kind TEXT PRIMARY KEY, paused_at TEXT NOT NULL);
+""",
+        "DROP TABLE queue_paused; DROP TABLE uploads; DROP TABLE schedules; DROP TABLE jobs;",
+    ),
+]
+LATEST = MIGRATIONS[-1].version
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    """Open the database with the settings every connection needs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # enforce the link rules
+    conn.execute("PRAGMA journal_mode = WAL")  # readers never block the writer; crash-safe
+    conn.execute("PRAGMA synchronous = FULL")  # a committed change survives a power cut
+    conn.execute("PRAGMA busy_timeout = 10000")  # a second writer waits instead of failing
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """All or nothing: commit at the end, roll back on any error (or a crash)."""
+    conn.execute("BEGIN IMMEDIATE")  # take the write lock now, so read-check-write is safe
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def backup(conn: sqlite3.Connection, folder: Path, label: str) -> Path:
+    """Copy the whole database to folder; keep only the newest KEEP_BACKUPS copies."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"assistant-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{label}.db"
+    with sqlite3.connect(target) as copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("assistant-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink()
+    return target
+
+
+def migrate(conn: sqlite3.Connection, target: int = LATEST, backup_dir: Path | None = None) -> list[str]:
+    """Move the schema to version target (up or down), one step per transaction. Returns what was done."""
+    current = current_version(conn)
+    if current > LATEST:
+        raise DatabaseError(
+            f"the database is at version {current}, but this program only knows up to version {LATEST}. "
+            "Use a newer version of the program; nothing was changed."
+        )
+    if not 0 <= target <= LATEST:
+        raise DatabaseError(f"unknown database version {target}; valid versions are 0 to {LATEST}")
+    if current != target and current > 0 and backup_dir is not None:
+        backup(conn, backup_dir, f"v{current}")
+    done = []
+    steps = MIGRATIONS[current:target] if target > current else reversed(MIGRATIONS[target:current])
+    for step in steps:
+        sql, new = (step.up, step.version) if target > current else (step.down, step.version - 1)
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {new};\nCOMMIT;")
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise DatabaseError(f"migration to version {new} failed and was undone: {exc}") from exc
+        done.append(f"{'up' if target > current else 'down'} to version {new}: {step.name}")
+    return done
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote src/assistant/db.py
+
+--- STEP 4.09: src/assistant/feed.py - NEW, 40 lines. the single live progress feed (many listeners, never blocks)
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/feed.py' @'
+"""One live progress feed for everything: jobs, uploads, imports, reminders, briefings.
+
+Any part of the program calls feed.publish(topic, **fields). Every open screen (GET /v1/progress)
+gets every update as it happens, plus the most recent ones when it connects. A slow or stuck screen
+never slows the work down: its queue is bounded and the oldest updates are dropped for it only.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+from collections import deque
+from datetime import UTC, datetime
+from typing import Any
+
+
+class Feed:
+    def __init__(self, keep: int = 100) -> None:
+        self.recent: deque[dict[str, Any]] = deque(maxlen=keep)
+        self._subscribers: set[queue.Queue[dict[str, Any]]] = set()
+        self._lock = threading.Lock()
+
+    def publish(self, topic: str, **fields: Any) -> None:
+        message = {"topic": topic, "time": datetime.now(UTC).isoformat(), **fields}
+        with self._lock:
+            self.recent.append(message)
+            for q in self._subscribers:
+                if q.full():
+                    q.get_nowait()  # this screen is behind: drop its oldest update, never block the work
+                q.put_nowait(message)
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=500)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote src/assistant/feed.py
+
+--- STEP 9: end of part 1 of 3
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 1 OF 3 FINISHED - now run part 2 (M4-instructions-part2-of-3.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 1 OF 3 FINISHED - now run part 2 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M3 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M4-backup-<date> (Step 2).
+
+END OF FILE
