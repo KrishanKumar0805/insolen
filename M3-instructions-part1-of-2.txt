@@ -1,0 +1,1798 @@
+==============================================================================
+M3-instructions-part1-of-2.txt
+M3 - service layer and local API - FastAPI v1, token, workspaces, safe retries, repeating events, hooks  |  PART 1 OF 2
+==============================================================================
+Upgrades the project from M2 to M3. This part contains: Steps 0-9, 12 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M3-instructions-part1-of-2.txt.
+  2. In VS Code open the repository (on your milestone-3 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M3-instructions-part1-of-2.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: check that M2 is in place (this milestone builds on it)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+if (-not ((Test-Path (Join-Path $global:ProjectRoot 'src\assistant\store.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\db.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\retention.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'tests\test_store.py')))) { throw "M2 files are missing. Set up M2 first (or switch to its branch), then run this again." }
+Write-Host "M2 found - OK" -ForegroundColor Green
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: M2 found - OK (green)
+
+--- STEP 2: back up the 10 files this milestone replaces (to your temp folder)
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$dest = Join-Path $env:TEMP ('M3-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+foreach ($f in @('README.md', 'docs/gap-log.md', 'pyproject.toml', 'requirements-dev.txt', 'requirements.txt', 'src/assistant/app.py', 'src/assistant/db.py', 'src/assistant/retention.py', 'src/assistant/settings.py', 'src/assistant/store.py')) { $from = Join-Path $global:ProjectRoot $f; if (Test-Path $from) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item $from $to } }
+Write-Host "Backed up to $dest"
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Backed up to ...\AppData\Local\Temp\M3-backup-<date>
+
+--- STEP 3.1: requirements-dev.txt - CHANGED in M3 (new pinned packages), 13 lines
+#>>>>> BEGIN STEP 3.1 >>>>> copy from the line below
+Write-ProjectFile 'requirements-dev.txt' @'
+# Test and lint tools, pinned exactly (including what pytest needs).
+-r requirements.txt
+pytest==9.2.0
+iniconfig==2.3.1
+packaging==26.4
+pluggy==1.7.0
+Pygments==2.21.0
+colorama==0.4.6 ; sys_platform == "win32"
+ruff==0.17.7
+# M3: in-process API tests (no network)
+httpx2==2.18.1
+httpcore2==2.18.1
+truststore==0.10.5
+'@
+#<<<<< END STEP 3.1 <<<<< copy up to the line above
+You should see:    wrote requirements-dev.txt
+
+--- STEP 3.2: requirements.txt - CHANGED in M3 (new pinned packages), 20 lines
+#>>>>> BEGIN STEP 3.2 >>>>> copy from the line below
+Write-ProjectFile 'requirements.txt' @'
+# Runtime dependencies, pinned exactly. tzdata = time-zone database (Windows has none built in).
+tzdata==2026.6
+# M3: local HTTP API. fastapi/uvicorn serve it; swagger-ui-bundle holds the docs page files locally.
+fastapi==0.168.1
+uvicorn==0.57.0
+swagger_ui_bundle==1.1.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.22
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+opentelemetry-api==1.46.1
+pydantic==2.14.4
+pydantic_core==2.50.5
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+'@
+#<<<<< END STEP 3.2 <<<<< copy up to the line above
+You should see:    wrote requirements.txt
+
+--- STEP 3.3: make sure .venv exists and has the pinned packages (NEW in M3: fastapi, uvicorn, swagger_ui_bundle and their pinned helpers; httpx2 for the tests)
+#>>>>> BEGIN STEP 3.3 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code and run again." }
+}
+Invoke-Checked 'Installing / checking pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3.3 <<<<< copy up to the line above
+You should see: download/install lines (needs internet the first time), then No broken requirements found.
+
+--- STEP 3.5: create your .env if you do not have one (an existing .env is never touched)
+#>>>>> BEGIN STEP 3.5 >>>>> copy from the line below
+$envFile = Join-Path $global:ProjectRoot '.env'
+if (Test-Path $envFile) { Write-Host ".env already exists - left exactly as it is (your keys are kept)" -ForegroundColor Green } else {
+    [IO.File]::WriteAllText($envFile, @'
+# Your local settings and secrets. This file is ignored by git: it is never committed.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@ + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "created .env (empty key slots - fill them in later)" -ForegroundColor Green
+}
+#<<<<< END STEP 3.5 <<<<< copy up to the line above
+You should see: .env already exists - left exactly as it is   OR   created .env (empty key slots)
+
+--- STEP 4.01: pyproject.toml - CHANGED in M3 (replaces the old file), 22 lines. lets ruff accept FastAPI's parameter style
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile 'pyproject.toml' @'
+[project]
+name = "local-desktop-assistant"
+version = "0.1.0"
+description = "Backend and agent layer of a local-first desktop assistant."
+requires-python = ">=3.11"
+dependencies = ["tzdata"]  # exact pins live in requirements.txt / requirements-dev.txt
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI declares parameters this way on purpose
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Query"]
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote pyproject.toml
+
+--- STEP 4.02: README.md - CHANGED in M3 (replaces the old file), 91 lines. adds the Local API (M3) section and the M3 settings
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Data (M2)
+
+Everything is stored in one SQLite file, `assistant.db`, in the data folder. It is created and upgraded
+automatically (a backup is saved in `backups\` first). Link rules, conflict rules, history and how long
+data is kept are explained in plain terms in `docs/data-rules.md`.
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py db status       # database version and record counts
+.\.venv\Scripts\python.exe src\main.py db migrate 1    # go back to schema version 1 (db migrate = latest)
+.\.venv\Scripts\python.exe src\main.py db retention    # what the next clean-up would remove
+.\.venv\Scripts\python.exe src\main.py db purge        # run the clean-up now
+.\.venv\Scripts\python.exe src\main.py search ghee     # full-text search in notes, tasks, messages
+```
+
+`trash_days` (default 30) and `history_days` (default 365) are settings like the others and change live.
+
+## Local API (M3)
+
+The service (`python src\main.py`) now serves the local API. Open **http://127.0.0.1:8080/docs** to try it in the
+browser: click **Authorize** and paste your token (`ASSISTANT_API_TOKEN` in `.env`). Rules for clients - errors,
+`If-Match`, `Idempotency-Key`, limits, workspaces, repeating events, hooks and versions - are in `docs/api-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/tasks -Headers $h
+```
+
+M3 settings (all change while running): `workspaces` (folders the assistant may touch, e.g.
+`workspaces = ['C:\Users\me\Work']`), `rate_limit_per_minute` (600), `max_request_bytes` (1048576), `hook_command`.
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. The setup
+creates a `.env` in the repository folder if there is none (it never overwrites yours). Put
+your keys there, one per line: `ASSISTANT_API_TOKEN=...` and `ASSISTANT_LLM_API_KEY=...`.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Design: `docs/M1-design-note.md`, `docs/data-rules.md`, `docs/api-rules.md`. Plans and decisions: `docs/M1-plan.md`, `docs/M2-plan.md`, `docs/M3-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.03: docs/M3-plan.md - NEW, 26 lines. the one-page M3 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'docs/M3-plan.md' @'
+# M3 plan (written before coding)
+
+**Goal:** one local HTTP API over a service layer that holds all application rules, so the API, later
+agents and scripts use the same operations, inside folders the user chose.
+
+## Risks
+- Rules leaking into the HTTP layer, so agents (M5) could bypass them.
+- A file path from a script reaching outside the allowed folders (`..`, absolute paths, links).
+- Retried or repeated requests creating duplicates; stale browser tabs overwriting newer edits.
+- Repeating events landing at the wrong local time after a clock change or a one-week move.
+- A flood of requests or a huge body freezing the service; error replies leaking internals.
+- The docs page silently loading files from the internet (breaks "local first").
+
+## Assumptions
+- One user, one token (`ASSISTANT_API_TOKEN`); no accounts or roles.
+- FastAPI + uvicorn are acceptable; the docs page files come from a local package (`swagger_ui_bundle`).
+- Clients send times with a time zone; a series repeats at the same local time in its own zone.
+- Hooks are the user's own trusted scripts, run as a command with the change as JSON on stdin.
+
+## Not clear from the brief (decided, see gap-log.md)
+- Whether clashing events are refused (no: saved, and the clashes are reported), what "out-of-date" means
+  (If-Match version + the M2 merge rule), how long retry keys live (1 day), what the limits are.
+
+## Done when
+- Every deliverable and every scenario step has a passing test that needs no network, the M1 and M2 tests
+  still pass, and the real service answers on its port with the docs page working offline.
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote docs/M3-plan.md
+
+--- STEP 4.04: docs/api-rules.md - NEW, 53 lines. rules for API clients: errors, If-Match, Idempotency-Key, limits, workspaces, calendar, hooks, versions
+#>>>>> BEGIN STEP 4.04 >>>>> copy from the line below
+Write-ProjectFile 'docs/api-rules.md' @'
+# API rules (M3) - for anyone writing a client or script
+
+## Basics
+- Base address `http://127.0.0.1:8080`. Interactive docs at `/docs` (served from local files, works offline).
+- `/v1/...` needs `Authorization: Bearer <token>`; the token is `ASSISTANT_API_TOKEN` in `.env`.
+  No token set on the machine: every `/v1` call answers 503 `not_configured`. `/health`, `/` and `/docs` are open.
+- Times must include a time zone (`2026-12-16T09:00:00+05:30`); answers give times in UTC.
+
+## Errors (always the same shape)
+`{"error": {"code": "...", "message": "...", "request_id": "...", "details": {...}}}` with the HTTP status.
+Codes: `unauthorized` 401, `outside_workspace` 403, `not_found` 404, `method_not_allowed` 405, `conflict` 409,
+`payload_too_large` 413, `invalid_input` 422, `version_required` 428, `rate_limited` 429, `not_configured` 503,
+`internal_error` 500 (no internals shown; the log has the details under the same request id).
+Every answer carries `X-Request-ID`, also stored with the request in the observability records.
+
+## Out-of-date copies and safe retries
+- Every record has a `version` (also sent as the `ETag` header). PATCH, DELETE and occurrence changes need
+  `If-Match: <version you read>`; without it: 428. If someone changed the record since: changes to other
+  fields are merged, the same field changed differently gives 409 with both values; a stale DELETE gives 409.
+- POST with `Idempotency-Key: <your text>`: sending the same request again (a restarted script) returns the
+  first answer with `Idempotent-Replayed: true` and creates nothing new. The same key with a different body
+  gives 422. Keys are remembered for 1 day; only successful creates are remembered, so a failed one can be retried.
+
+## Limits (settings, change while running)
+- `max_request_bytes` (default 1 MiB): bigger bodies get 413 before anything is done.
+- `rate_limit_per_minute` (default 600, bursts up to the same number): more gets 429 with `Retry-After: <seconds>`.
+  `/health` is never limited.
+
+## Workspaces (the access boundary)
+`workspaces` lists the ONLY folders the assistant may touch (config.toml list, or folders separated by `;`).
+Files are addressed as `/v1/files/<folder name>?path=<path inside it>`. Refused with 403: absolute paths,
+drive letters, `..` leaving the folder, links or junctions pointing outside, device names (CON, NUL, ...),
+`name:stream`, unknown folder names, and everything when no workspace is set. Later milestones (documents,
+agents, tools) must go through the same check (`workspace.resolve`); nothing else opens user files.
+
+## Calendar
+- A repeating event (`recurrence`: daily / weekly / monthly, `interval`, `count` or `until`) repeats at the
+  same local time in its `timezone`, so it keeps its local time across clock changes.
+- `GET /v1/calendar?start=&end=` lists every occurrence (max 366 days). To move or cancel ONE occurrence:
+  `PUT /v1/events/{id}/occurrences/{original start}` with `{"start_at","end_at"}` or `{"cancel": true}`
+  (moves of at most 30 days). Changing the series' time, zone or rule clears these one-off changes.
+- Clashing events are allowed (double-booking happens); the answer lists the clashes in `clashes`.
+
+## Hooks
+`hook_command` runs after every task or event create / update / delete, with the change as JSON on stdin and
+the event name in `ASSISTANT_EVENT`. It runs in the background (never slows or breaks the request), is stopped
+after 30 s, gets no secrets in its environment, and every run is recorded through observability.
+
+## Versions and phasing out
+The path starts with the version (`/v1`). `GET /v1` shows its status. A breaking change gets a new version
+(`/v2`) while the old one keeps working; the old one is then marked deprecated: every answer carries
+`Deprecation: true` and `Sunset: <date>`, at least 6 months ahead, listed in the README. After the sunset date
+it is removed. Adding fields or endpoints is not breaking and stays in the same version.
+'@
+#<<<<< END STEP 4.04 <<<<< copy up to the line above
+You should see:    wrote docs/api-rules.md
+
+--- STEP 4.05: docs/gap-log.md - CHANGED in M3 (replaces the old file), 29 lines. adds the M3 decisions (rows 17-25)
+#>>>>> BEGIN STEP 4.05 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+| 10 | Database tooling | Python's built-in `sqlite3` and a small migration list (up and down) - no ORM or new packages needed |
+| 11 | Delete behaviour | trash first (soft delete); a project's tasks go with it, its notes and events are only unlinked (docs/data-rules.md) |
+| 12 | Two writers on one record | merge changes to different fields; same field -> `ConflictError` with both values, nothing lost |
+| 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
+| 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
+| 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+| 16 | Secrets template | no `.env.example` in git (owner's choice); setup creates a local `.env` with empty key slots if none exists, README lists the keys |
+| 17 | Web framework | FastAPI + uvicorn (pinned); docs page files from `swagger_ui_bundle`, so nothing loads from the internet |
+| 18 | Clashing events | allowed and saved; the answer lists the clashes (people do double-book) |
+| 19 | Out-of-date copy | `If-Match: <version>` required for changes; M2 merge rule for different fields, 409 for the same field |
+| 20 | Retried requests | `Idempotency-Key` on creates, remembered 1 day in SQLite; same key + other body = 422 |
+| 21 | Limits | 1 MiB per request (413), 600 requests per minute per client (429 + Retry-After); both settings |
+| 22 | File boundary | deny by default: only folders in `workspaces`, checked after resolving `..` and links |
+| 23 | Repeat rules | daily/weekly/monthly at the same local time in the event's zone; one-off moves max 30 days |
+| 24 | Baseline GET | `/health` and `/` answer `{"status": "ok"}`; other non-API GETs too, as the baseline did |
+| 25 | Hooks | one `hook_command`, background, 30 s limit, JSON on stdin, no secrets in its environment |
+'@
+#<<<<< END STEP 4.05 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.06: src/assistant/api.py - NEW, 415 lines. the local HTTP API v1: token, errors, limits, retries, If-Match, offline docs, request records
+#>>>>> BEGIN STEP 4.06 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api.py' @'
+"""Local HTTP API (FastAPI) over the service layer. Rules for clients: docs/api-rules.md.
+
+- /v1/... needs `Authorization: Bearer <api_token>`; /health, / and /docs are open.
+- Every error has the same shape: {"error": {"code", "message", "request_id", "details"}}.
+- Changing or deleting a record needs `If-Match: <version>` (from the record or its ETag header).
+- `Idempotency-Key: <any text>` on a create makes a retried request return the first answer.
+- Request size and rate are limited (settings max_request_bytes, rate_limit_per_minute).
+- Every request is recorded through the observability system with its request id and duration.
+- The interactive docs at /docs are served from local files: nothing is loaded from the internet.
+"""
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from typing import Any, Literal
+
+import swagger_ui_bundle
+from fastapi import APIRouter, Depends, FastAPI, Header, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.openapi.docs import get_swagger_ui_html
+from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException
+
+from .observe import OBSERVER
+from .services import ServiceError, Services
+from .settings import Settings
+
+log = logging.getLogger("assistant.api")
+VERSIONS = {"v1": {"status": "current", "sunset": None}}  # see docs/api-rules.md "Versions"
+CODES = {
+    400: "bad_request",
+    401: "unauthorized",
+    403: "forbidden",
+    404: "not_found",
+    405: "method_not_allowed",
+    409: "conflict",
+    413: "payload_too_large",
+    422: "invalid_input",
+    428: "version_required",
+    429: "rate_limited",
+    503: "not_configured",
+}
+
+
+# ---------------------------------------------------------------------- schemas (create / update / read)
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class TaskCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    notes: str = ""
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] = "open"
+    project_id: str | None = None
+
+
+class TaskUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    notes: str | None = None
+    due_at: AwareDatetime | None = None
+    status: Literal["open", "done", "cancelled"] | None = None
+    project_id: str | None = None
+
+
+class Repeat(Strict):
+    freq: Literal["daily", "weekly", "monthly"]
+    interval: int = Field(1, ge=1, le=366)
+    count: int | None = Field(None, ge=1, le=1000)
+    until: AwareDatetime | None = None
+
+
+class EventCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    timezone: str = Field("UTC", description="IANA name, e.g. Europe/London; a series repeats at this local time")
+    location: str = ""
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class EventUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    timezone: str | None = None
+    location: str | None = None
+    recurrence: Repeat | None = None
+    project_id: str | None = None
+
+
+class NoteCreate(Strict):
+    title: str = Field(min_length=1, max_length=500)
+    body: str = ""
+    tags: list[str] = []
+    project_id: str | None = None
+
+
+class NoteUpdate(Strict):
+    title: str | None = Field(None, min_length=1, max_length=500)
+    body: str | None = None
+    tags: list[str] | None = None
+    project_id: str | None = None
+
+
+class OccurrenceChange(Strict):
+    start_at: AwareDatetime | None = None
+    end_at: AwareDatetime | None = None
+    cancel: bool = False
+
+
+class FileWrite(Strict):
+    content: str
+
+
+class Read(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str
+    version: int
+    created_at: str
+    updated_at: str
+
+
+# ---------------------------------------------------------------------- errors
+def error(
+    request: Request, status: int, code: str, message: str, details: Any = None, headers: Any = None
+) -> JSONResponse:
+    request_id = getattr(request.state, "request_id", None)
+    body = {"error": {"code": code, "message": message, "request_id": request_id, "details": details or {}}}
+    return JSONResponse(jsonable_encoder(body), status_code=status, headers=headers)
+
+
+def install_errors(app: FastAPI) -> None:
+    @app.exception_handler(ServiceError)
+    async def service_error(request: Request, exc: ServiceError) -> JSONResponse:
+        return error(request, exc.status, exc.code, str(exc), exc.details)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request: Request, exc: RequestValidationError) -> JSONResponse:
+        problems = [{"where": ".".join(str(p) for p in e["loc"]), "problem": e["msg"]} for e in exc.errors()]
+        return error(request, 422, "invalid_input", "the request is not valid", {"problems": problems})
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request: Request, exc: HTTPException) -> JSONResponse:
+        return error(
+            request, exc.status_code, CODES.get(exc.status_code, "error"), str(exc.detail), headers=exc.headers
+        )
+
+    @app.exception_handler(Exception)
+    async def crash(request: Request, exc: Exception) -> JSONResponse:
+        log.exception("unexpected error in %s %s", request.method, request.url.path)
+        return error(request, 500, "internal_error", "something went wrong; the log has details under this request id")
+
+
+# ---------------------------------------------------------------------- limits + request observability (ASGI)
+class Guard:
+    """Outermost layer: request id, rate limit, size limit, version headers, one observability entry per request."""
+
+    def __init__(self, app: Any, settings: Callable[[], Settings]) -> None:
+        self.app, self.settings = app, settings
+        self.tokens: dict[str, tuple[float, float]] = {}  # client -> (tokens left, last time)
+        self.lock = threading.Lock()
+
+    def allow(self, client: str, per_minute: int) -> float:
+        """Token bucket: up to per_minute at once, refilled steadily. Returns 0 or seconds to wait."""
+        with self.lock:
+            now = time.monotonic()
+            tokens, last = self.tokens.get(client, (per_minute, now))
+            tokens = min(per_minute, tokens + (now - last) * per_minute / 60)
+            if tokens >= 1:
+                self.tokens[client] = (tokens - 1, now)
+                return 0.0
+            self.tokens[client] = (tokens, now)
+            return (1 - tokens) * 60 / per_minute
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        s, t0, request_id = self.settings(), time.perf_counter(), uuid.uuid4().hex[:16]
+        scope.setdefault("state", {})["request_id"] = request_id
+        path, status = scope["path"], [500]
+        version = VERSIONS.get(path.strip("/").split("/")[0])
+
+        async def send_with_headers(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                status[0] = message["status"]
+                extra = [(b"x-request-id", request_id.encode())]
+                if version and version["status"] == "deprecated":
+                    extra += [(b"deprecation", b"true"), (b"sunset", str(version["sunset"]).encode())]
+                message["headers"] = [*message.get("headers", []), *extra]
+            await send(message)
+
+        async def reject(code: int, message: str, headers: dict[str, str] | None = None) -> None:
+            body = json.dumps(
+                {"error": {"code": CODES[code], "message": message, "request_id": request_id, "details": {}}}
+            ).encode()
+            head = [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]
+            head += [(k.encode(), v.encode()) for k, v in (headers or {}).items()]
+            await send_with_headers({"type": "http.response.start", "status": code, "headers": head})
+            await send({"type": "http.response.body", "body": body})
+
+        received = 0
+
+        async def counted_receive() -> Any:
+            nonlocal received
+            message = await receive()
+            received += len(message.get("body", b""))
+            if received > s.max_request_bytes:
+                raise HTTPException(413, f"request body is larger than {s.max_request_bytes} bytes")
+            return message
+
+        try:
+            length = dict(scope["headers"]).get(b"content-length", b"0")
+            wait = self.allow((scope.get("client") or ("local",))[0], s.rate_limit_per_minute) if version else 0
+            if wait:
+                await reject(
+                    429,
+                    f"more than {s.rate_limit_per_minute} requests per minute; wait and retry",
+                    {"retry-after": str(int(wait) + 1)},
+                )
+            elif not length.isdigit() or int(length) > s.max_request_bytes:
+                await reject(413, f"request body is larger than {s.max_request_bytes} bytes")
+            else:
+                await self.app(scope, counted_receive, send_with_headers)
+        finally:
+            OBSERVER.record(
+                "http.request",
+                status="ok" if status[0] < 500 else "error",
+                duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+                request_id=request_id,
+                method=scope["method"],
+                path=path,
+                http_status=status[0],
+            )
+
+
+# ---------------------------------------------------------------------- app
+def create_app(services: Services, settings: Callable[[], Settings]) -> Any:
+    app = FastAPI(
+        title="Local Desktop Assistant API",
+        version="1",
+        docs_url=None,
+        redoc_url=None,
+        description="Local API of the assistant. Click Authorize and paste your API token (ASSISTANT_API_TOKEN).",
+    )
+    install_errors(app)
+    bearer = HTTPBearer(auto_error=False)
+    lock = threading.RLock()  # one change at a time: keeps read-check-write and retried requests safe
+
+    def token(creds: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        expected = settings().api_token.value
+        if not expected:
+            raise HTTPException(503, "no API token is set on this machine: put ASSISTANT_API_TOKEN=... in .env")
+        if creds is None or not hmac.compare_digest(creds.credentials.encode(), expected.encode()):
+            raise HTTPException(401, "missing or wrong API token", headers={"WWW-Authenticate": "Bearer"})
+
+    def version_of(if_match: str | None) -> int:
+        text = (if_match or "").strip().removeprefix("W/").strip('"')
+        if not text.isdigit():
+            raise HTTPException(428, "send If-Match: <version> with the version you last read (see the ETag header)")
+        return int(text)
+
+    def reply(data: Any, status: int = 200) -> JSONResponse:
+        headers = {"ETag": f'"{data["version"]}"'} if isinstance(data, dict) and "version" in data else None
+        return JSONResponse(jsonable_encoder(data), status_code=status, headers=headers)
+
+    def once(request: Request, key: str | None, body: Any, run: Callable[[], Any]) -> JSONResponse:
+        """Same Idempotency-Key + same request = the first answer again, without doing it twice."""
+        with lock:
+            if not key:
+                return reply(run(), 201)
+            fingerprint = hashlib.sha256(
+                json.dumps([request.method, request.url.path, jsonable_encoder(body)], sort_keys=True).encode()
+            ).hexdigest()
+            seen = services.store.remembered(key)
+            if seen is not None:
+                if seen["fingerprint"] != fingerprint:
+                    raise HTTPException(422, "this Idempotency-Key was already used for a different request")
+                response = reply(json.loads(seen["body"]), seen["status"])
+                response.headers["Idempotent-Replayed"] = "true"
+                return response
+            response = reply(run(), 201)
+            services.store.remember(key, fingerprint, 201, response.body.decode())
+            return response
+
+    @app.get("/health", include_in_schema=False)
+    @app.get("/", include_in_schema=False)
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    app.mount("/docs-static", StaticFiles(directory=swagger_ui_bundle.swagger_ui_path), name="docs-static")
+
+    @app.get("/docs", include_in_schema=False)
+    def docs() -> Any:
+        return get_swagger_ui_html(
+            openapi_url="/openapi.json",
+            title="Local Desktop Assistant API",
+            swagger_js_url="/docs-static/swagger-ui-bundle.js",
+            swagger_css_url="/docs-static/swagger-ui.css",
+            swagger_favicon_url="/docs-static/favicon-32x32.png",
+        )
+
+    v1 = APIRouter(prefix="/v1", dependencies=[Depends(token)])
+
+    @v1.get("", tags=["api"])
+    def about() -> dict[str, Any]:
+        return {"version": "v1", **VERSIONS["v1"], "versions": VERSIONS}
+
+    def records(kind: str, path: str, create: type[BaseModel], update: type[BaseModel]) -> None:
+        tag = [path]
+
+        @v1.get(f"/{path}", tags=tag, operation_id=f"list_{path}", response_model=list[Read])
+        def list_all(project_id: str | None = None, status: str | None = None) -> Any:
+            with lock:
+                return services.list(kind, project_id=project_id, **({"status": status} if status else {}))
+
+        @v1.post(f"/{path}", tags=tag, operation_id=f"create_{path}", status_code=201, response_model=Read)
+        def add(body: create, request: Request, idempotency_key: str | None = Header(None)) -> Any:
+            return once(
+                request, idempotency_key, body, lambda: services.create(kind, body.model_dump(exclude_unset=True))
+            )
+
+        @v1.get(f"/{path}/{{record_id}}", tags=tag, operation_id=f"get_{path}", response_model=Read)
+        def one(record_id: str) -> Any:
+            with lock:
+                return reply(services.get(kind, record_id))
+
+        @v1.patch(f"/{path}/{{record_id}}", tags=tag, operation_id=f"update_{path}", response_model=Read)
+        def change(record_id: str, body: update, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return reply(
+                    services.update(kind, record_id, version_of(if_match), body.model_dump(exclude_unset=True))
+                )
+
+        @v1.delete(f"/{path}/{{record_id}}", tags=tag, operation_id=f"delete_{path}")
+        def remove(record_id: str, if_match: str | None = Header(None)) -> Any:
+            with lock:
+                return {"moved_to_trash": True, "affected": services.delete(kind, record_id, version_of(if_match))}
+
+        @v1.get(f"/{path}/{{record_id}}/history", tags=tag, operation_id=f"history_{path}")
+        def history(record_id: str) -> Any:
+            with lock:
+                return services.history(kind, record_id)
+
+        @v1.post(f"/{path}/{{record_id}}/restore/{{version}}", tags=tag, operation_id=f"restore_{path}")
+        def restore(record_id: str, version: int) -> Any:
+            with lock:
+                return reply(services.restore_version(kind, record_id, version))
+
+    records("task", "tasks", TaskCreate, TaskUpdate)
+    records("event", "events", EventCreate, EventUpdate)
+    records("note", "notes", NoteCreate, NoteUpdate)
+
+    @v1.get("/calendar", tags=["events"])
+    def calendar(start: AwareDatetime, end: AwareDatetime) -> Any:
+        """Every occurrence between start and end: repeating events expanded, exceptions applied."""
+        with lock:
+            return services.agenda(start, end)
+
+    @v1.put("/events/{event_id}/occurrences/{occurrence}", tags=["events"])
+    def occurrence(event_id: str, occurrence: str, body: OccurrenceChange, if_match: str | None = Header(None)) -> Any:
+        """Move or cancel ONE occurrence (its original start, from /v1/calendar) of a repeating event."""
+        with lock:
+            return reply(
+                services.change_occurrence(
+                    event_id, occurrence, version_of(if_match), body.start_at, body.end_at, body.cancel
+                )
+            )
+
+    @v1.get("/search", tags=["search"])
+    def search(q: str) -> Any:
+        with lock:
+            return services.search(q)
+
+    @v1.get("/workspaces", tags=["files"])
+    def workspaces() -> Any:
+        return services.workspaces()
+
+    @v1.get("/files/{workspace}", tags=["files"])
+    def read(workspace: str, path: str = "") -> Any:
+        """A folder gives its listing; a file gives its text."""
+        target = services._path(workspace, path)
+        if target.is_dir():
+            return {"folder": path, "items": services.list_files(workspace, path)}
+        return {"file": path, "content": services.read_file(workspace, path)}
+
+    @v1.put("/files/{workspace}", tags=["files"])
+    def write(workspace: str, path: str, body: FileWrite) -> Any:
+        return services.write_file(workspace, path, body.content)
+
+    @v1.delete("/files/{workspace}", tags=["files"])
+    def delete_file(workspace: str, path: str) -> Any:
+        services.delete_file(workspace, path)
+        return {"deleted": path}
+
+    app.include_router(v1)
+
+    @app.api_route("/{rest:path}", methods=["GET"], include_in_schema=False)
+    def anything(rest: str) -> Any:
+        if re.match(r"v\d+(/|$)", rest):
+            raise HTTPException(404, f"no such API address: /{rest}")
+        return {"status": "ok"}  # the baseline answered every GET like this; kept for earlier callers
+
+    return Guard(app, settings)
+'@
+#<<<<< END STEP 4.06 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api.py
+
+--- STEP 4.07: src/assistant/app.py - CHANGED in M3 (replaces the old file), 215 lines. the service now serves the API (uvicorn on an exclusive port); clean Ctrl+C
+#>>>>> BEGIN STEP 4.07 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import db, logs, retention
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import Settings, SettingsError, SettingsManager
+from .store import KINDS, Store
+
+log = logging.getLogger("assistant")
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Refuses a port that another program already uses (Windows would otherwise share it silently)."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_socket(host: str, port: int) -> socket.socket:
+    """Listen on host:port, refusing a port another program uses (Windows would otherwise share it)."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    sock.listen(128)
+    return sock
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    add_secret(settings.api_token.value)
+    add_secret(settings.llm_api_key.value)
+
+
+def _open_store(s: Settings) -> Store:
+    """Open the database (created or upgraded automatically, with a backup first)."""
+    return Store.open(s.data_dir)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        store = _open_store(s)
+        with OBSERVER.step("retention.purge"):
+            removed = retention.purge(store, manager.settings.trash_days, manager.settings.history_days)
+        log.info(
+            "database ready (version %s); clean-up removed: %s", db.current_version(store.conn), removed or "nothing"
+        )
+        try:
+            sock = bind_socket(s.host, s.port)
+        except OSError as exc:
+            log.error(
+                "port %s is already in use by another program (%s). Stop that program or use --set port=9000",
+                s.port,
+                exc,
+            )
+            store.close()
+            return 2
+        import uvicorn  # imported here so the quick commands (config, db, search) start fast
+
+        from .api import create_app
+        from .hooks import Hooks
+        from .services import Services
+
+        services = Services(store, lambda: manager.settings, Hooks(lambda: manager.settings.hook_command))
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(services, lambda: manager.settings), log_config=None, access_log=False)
+        )
+        manager.watch()
+        if not s.api_token.value:
+            log.warning("no API token is set: /v1 answers 503 until you put ASSISTANT_API_TOKEN=... in .env")
+        log.info("listening on http://127.0.0.1:%s (docs: /docs, Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.run(sockets=[sock])
+        except KeyboardInterrupt:  # uvicorn has already shut down cleanly; Ctrl+C is the normal way to stop
+            log.info("stopped")
+        finally:
+            manager.stop()
+            sock.close()
+            store.close()
+    return 0
+
+
+def _db_command(words: list[str], s: Settings) -> int:
+    """db status | db migrate [VERSION] | db retention | db purge | search WORDS..."""
+    OBSERVER.configure(s.data_dir)
+    with OBSERVER.run("search" if words[0] == "search" else " ".join(words[:2])):  # never the search text
+        if words[:2] == ["db", "status"]:
+            conn = db.connect(s.data_dir / "assistant.db")
+            print(
+                f"database : {s.data_dir / 'assistant.db'}\nversion  : {db.current_version(conn)} (latest {db.LATEST})"
+            )
+            if db.current_version(conn) >= 1:
+                for kind, spec in KINDS.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {spec.table} WHERE deleted_at IS NULL").fetchone()[0]
+                    print(f"{kind:13}: {count}")
+            conn.close()
+        elif words[:2] == ["db", "migrate"] and len(words) <= 3:
+            conn = db.connect(s.data_dir / "assistant.db")
+            target = int(words[2]) if len(words) == 3 else db.LATEST
+            steps = db.migrate(conn, target, backup_dir=s.data_dir / "backups")
+            print("\n".join(steps) or f"already at version {target}")
+            conn.close()
+        elif words in (["db", "retention"], ["db", "purge"]):
+            store = _open_store(s)
+            if words[1] == "retention":
+                items = retention.preview(store, s.trash_days, s.history_days)
+                for item in items:
+                    print(f"{item['kind']:13} {item['id']}  - {item['reason']}")
+                print(f"{len(items)} item(s) would be removed by the next clean-up")
+            else:
+                print(f"removed: {retention.purge(store, s.trash_days, s.history_days) or 'nothing'}")
+            store.close()
+        elif words[0] == "search" and len(words) > 1:
+            store = _open_store(s)
+            for hit in store.search(" ".join(words[1:])):
+                print(f"{hit['kind']:8} {hit['record_id']}  {hit['title']}  {hit['snippet']}")
+            store.close()
+        else:
+            return -1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="*",
+        help="serve (default) | config check | config show | runs list | db status | db migrate [VERSION] | "
+        "db retention | db purge | search WORDS",
+    )
+    args = parser.parse_args(argv)
+    words = args.command or ["serve"]
+    command = " ".join(words)
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:10} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    elif words[0] in ("db", "search"):
+        try:
+            if _db_command(words, s) == 0:
+                return 0
+        except (db.DatabaseError, ValueError) as exc:
+            print(f"Database problem: {exc}", file=sys.stderr)
+            return 2
+        parser.error(f"unknown command {command!r}")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+'@
+#<<<<< END STEP 4.07 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.08: src/assistant/db.py - CHANGED in M3 (replaces the old file), 170 lines. adds migration 3: event time zone / repeat rule / exceptions, remembered request keys
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/db.py' @'
+"""SQLite database: connection, transactions and versioned schema migrations (up and down).
+
+The schema version lives in PRAGMA user_version. Each migration runs in one transaction, so a
+crash or power cut leaves the database at the old or the new version, never in between.
+A copy of the database is saved in <data_dir>/backups before any version change.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+KEEP_BACKUPS = 5
+_COMMON = "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, deleted_at TEXT"
+
+
+class DatabaseError(RuntimeError):
+    """The database cannot be used as it is; the message says why and what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    up: str
+    down: str
+
+
+MIGRATIONS = [
+    Migration(
+        1,
+        "initial tables",
+        f"""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, {_COMMON});
+CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT, done INTEGER NOT NULL DEFAULT 0, {_COMMON});
+CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', {_COMMON});
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE messages (id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')), content TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL DEFAULT '{{}}', {_COMMON});
+CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at TEXT, {_COMMON});
+CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, op TEXT NOT NULL, data TEXT NOT NULL, changed_at TEXT NOT NULL);
+CREATE INDEX history_record ON history (kind, record_id, version);
+CREATE INDEX tasks_project ON tasks (project_id);
+CREATE INDEX events_project ON events (project_id);
+CREATE INDEX notes_project ON notes (project_id);
+CREATE INDEX messages_conversation ON messages (conversation_id);
+CREATE VIRTUAL TABLE search_index USING fts5(kind UNINDEXED, record_id UNINDEXED, title, body,
+    tokenize = 'unicode61 remove_diacritics 2');
+""",
+        """
+DROP TABLE search_index; DROP TABLE history; DROP TABLE memories; DROP TABLE workflows; DROP TABLE messages;
+DROP TABLE conversations; DROP TABLE notes; DROP TABLE events; DROP TABLE tasks; DROP TABLE projects;
+""",
+    ),
+    Migration(
+        2,
+        "tasks: done flag becomes status (open / done / cancelled), existing data converted",
+        """
+ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled'));
+UPDATE tasks SET status = CASE WHEN done THEN 'done' ELSE 'open' END;
+ALTER TABLE tasks DROP COLUMN done;
+UPDATE history SET data = json_set(json_remove(data, '$.done'), '$.status',
+    CASE WHEN json_extract(data, '$.done') THEN 'done' ELSE 'open' END) WHERE kind = 'task';
+""",
+        """
+ALTER TABLE tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET done = (status = 'done');
+ALTER TABLE tasks DROP COLUMN status;
+UPDATE history SET data = json_set(json_remove(data, '$.status'), '$.done',
+    json_extract(data, '$.status') = 'done') WHERE kind = 'task';
+""",
+    ),
+    Migration(
+        3,
+        "events: time zone, repeat rule and exceptions; remembered request keys (safe retries)",
+        """
+ALTER TABLE events ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+ALTER TABLE events ADD COLUMN recurrence TEXT;
+ALTER TABLE events ADD COLUMN exceptions TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE idempotency (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL);
+""",
+        """
+DROP TABLE idempotency;
+ALTER TABLE events DROP COLUMN exceptions;
+ALTER TABLE events DROP COLUMN recurrence;
+ALTER TABLE events DROP COLUMN timezone;
+UPDATE history SET data = json_remove(data, '$.timezone', '$.recurrence', '$.exceptions') WHERE kind = 'event';
+""",
+    ),
+]
+LATEST = MIGRATIONS[-1].version
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    """Open the database with the settings every connection needs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # enforce the link rules
+    conn.execute("PRAGMA journal_mode = WAL")  # readers never block the writer; crash-safe
+    conn.execute("PRAGMA synchronous = FULL")  # a committed change survives a power cut
+    conn.execute("PRAGMA busy_timeout = 10000")  # a second writer waits instead of failing
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """All or nothing: commit at the end, roll back on any error (or a crash)."""
+    conn.execute("BEGIN IMMEDIATE")  # take the write lock now, so read-check-write is safe
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def backup(conn: sqlite3.Connection, folder: Path, label: str) -> Path:
+    """Copy the whole database to folder; keep only the newest KEEP_BACKUPS copies."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"assistant-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{label}.db"
+    with sqlite3.connect(target) as copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("assistant-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink()
+    return target
+
+
+def migrate(conn: sqlite3.Connection, target: int = LATEST, backup_dir: Path | None = None) -> list[str]:
+    """Move the schema to version target (up or down), one step per transaction. Returns what was done."""
+    current = current_version(conn)
+    if current > LATEST:
+        raise DatabaseError(
+            f"the database is at version {current}, but this program only knows up to version {LATEST}. "
+            "Use a newer version of the program; nothing was changed."
+        )
+    if not 0 <= target <= LATEST:
+        raise DatabaseError(f"unknown database version {target}; valid versions are 0 to {LATEST}")
+    if current != target and current > 0 and backup_dir is not None:
+        backup(conn, backup_dir, f"v{current}")
+    done = []
+    steps = MIGRATIONS[current:target] if target > current else reversed(MIGRATIONS[target:current])
+    for step in steps:
+        sql, new = (step.up, step.version) if target > current else (step.down, step.version - 1)
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {new};\nCOMMIT;")
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise DatabaseError(f"migration to version {new} failed and was undone: {exc}") from exc
+        done.append(f"{'up' if target > current else 'down'} to version {new}: {step.name}")
+    return done
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote src/assistant/db.py
+
+--- STEP 4.09: src/assistant/hooks.py - NEW, 66 lines. runs the user's hook_command when tasks or events change
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/hooks.py' @'
+"""Event hooks: tell the user's own local script when tasks or events change.
+
+Setting `hook_command` (for example: py C:\\scripts\\on_change.py). After every task or event
+create / update / delete, the command runs in the background with the change as JSON on stdin and
+the event name in the ASSISTANT_EVENT environment variable (e.g. task.updated). A slow or failing
+script never blocks or breaks the request: it is stopped after TIMEOUT seconds, and every run is
+recorded through the observability system. Secrets are removed from the script's environment.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from typing import Any
+
+from .observe import OBSERVER
+
+log = logging.getLogger(__name__)
+TIMEOUT = 30
+
+
+class Hooks:
+    def __init__(self, command: Callable[[], str]) -> None:
+        self.command = command  # read on every change, so editing the setting applies live
+
+    def emit(self, event: str, record: dict[str, Any]) -> threading.Thread | None:
+        cmd = self.command()
+        if not cmd:
+            return None
+        payload = json.dumps({"event": event, "record": record})  # ASCII-only JSON: safe in any console encoding
+        thread = threading.Thread(target=self.run, args=(cmd, event, payload), name="hook", daemon=True)
+        thread.start()
+        return thread
+
+    def run(self, cmd: str, event: str, payload: str) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("ASSISTANT_API_TOKEN", "ASSISTANT_LLM_API_KEY")}
+        t0, status, detail = time.perf_counter(), "ok", ""
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=True,
+                input=payload,
+                text=True,
+                capture_output=True,
+                errors="replace",
+                timeout=TIMEOUT,
+                env={**env, "ASSISTANT_EVENT": event},
+            )
+            if proc.returncode:
+                status, detail = "error", f"exit code {proc.returncode}: {proc.stderr.strip()[-200:]}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            status, detail = "error", type(exc).__name__
+        if status != "ok":
+            log.warning("hook for %s failed: %s", event, detail)
+        OBSERVER.record(
+            "hook",
+            status=status,
+            duration_ms=round((time.perf_counter() - t0) * 1000, 3),
+            hook_event=event,
+            detail=detail,
+        )
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote src/assistant/hooks.py
+
+--- STEP 4.10: src/assistant/recurrence.py - NEW, 122 lines. repeating events: same local time across clock changes, exceptions
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/recurrence.py' @'
+"""Repeating events: a series and its exceptions, expanded into occurrences for a time window.
+
+Rules (also in docs/api-rules.md):
+- A series repeats at the same LOCAL wall-clock time in its own time zone (the event's `timezone`),
+  so a weekly 10:00 meeting stays at 10:00 when the clocks change; its UTC time moves instead.
+- A local time that does not exist on a clock-change day (spring forward) moves forward by the gap;
+  a local time that happens twice (fall back) uses the first one.
+- freq: daily | weekly | monthly, every `interval` periods, stopping after `count` occurrences or at
+  `until` (whichever comes first). Monthly on the 31st skips months without a 31st.
+- Exceptions are keyed by the occurrence's original start (UTC ISO text): null cancels that one
+  occurrence, {"start_at", "end_at"} moves it (by at most MAX_MOVE). Other occurrences are unchanged.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+FREQS = ("daily", "weekly", "monthly")
+MAX_MOVE = timedelta(days=30)
+MAX_STEPS = 20_000  # safety limit on how far a series is followed
+
+
+def _utc(value: str) -> datetime:
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def validate(rule: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Check a repeat rule and return it in stored form (until in UTC), or None for a one-off event."""
+    if rule is None:
+        return None
+    unknown = set(rule) - {"freq", "interval", "count", "until"}
+    if unknown:
+        raise ValueError(f"unknown repeat field(s): {', '.join(sorted(unknown))}")
+    if rule.get("freq") not in FREQS:
+        raise ValueError(f"repeat freq must be one of: {', '.join(FREQS)}")
+    clean: dict[str, Any] = {"freq": rule["freq"], "interval": rule.get("interval", 1)}
+    if not isinstance(clean["interval"], int) or not 1 <= clean["interval"] <= 366:
+        raise ValueError("repeat interval must be a whole number from 1 to 366")
+    if rule.get("count") is not None:
+        if not isinstance(rule["count"], int) or not 1 <= rule["count"] <= 1000:
+            raise ValueError("repeat count must be a whole number from 1 to 1000")
+        clean["count"] = rule["count"]
+    if rule.get("until") is not None:
+        until = rule["until"] if isinstance(rule["until"], datetime) else datetime.fromisoformat(str(rule["until"]))
+        if until.tzinfo is None:
+            raise ValueError("repeat until must include a time zone")
+        clean["until"] = until.astimezone(UTC).isoformat()
+    return clean
+
+
+def _step(local: datetime, freq: str, n: int) -> datetime | None:
+    if freq == "daily":
+        return local + timedelta(days=n)
+    if freq == "weekly":
+        return local + timedelta(weeks=n)
+    month = local.month - 1 + n
+    try:
+        return local.replace(year=local.year + month // 12, month=month % 12 + 1)
+    except ValueError:  # e.g. the 31st in a 30-day month: no occurrence that month
+        return None
+
+
+def series_starts(event: dict[str, Any]) -> Iterator[datetime]:
+    """Original UTC start of every occurrence, in order (exceptions not applied)."""
+    first = _utc(event["start_at"])
+    rule = event.get("recurrence")
+    if not rule:
+        yield first
+        return
+    tz = ZoneInfo(event.get("timezone") or "UTC")
+    wall = first.astimezone(tz).replace(tzinfo=None)  # the local clock time that repeats
+    until = _utc(rule["until"]) if rule.get("until") else None
+    produced = 0
+    for n in range(MAX_STEPS):
+        local = _step(wall, rule["freq"], n * rule["interval"])
+        if local is None:
+            continue
+        when = local.replace(tzinfo=tz).astimezone(UTC)  # fold=0: first of two, gap shifts forward
+        if (until and when > until) or (rule.get("count") and produced >= rule["count"]):
+            return
+        produced += 1
+        yield when
+
+
+def occurrences(event: dict[str, Any], start: datetime, end: datetime) -> list[dict[str, Any]]:
+    """Occurrences that overlap [start, end), with exceptions applied, sorted by start."""
+    duration = _utc(event["end_at"]) - _utc(event["start_at"])
+    exceptions = event.get("exceptions") or {}
+    found = []
+    for original in series_starts(event):
+        if original >= end + MAX_MOVE:
+            break
+        key = original.isoformat()
+        if key in exceptions and exceptions[key] is None:
+            continue  # cancelled
+        moved = exceptions.get(key)
+        begin = _utc(moved["start_at"]) if moved else original
+        finish = _utc(moved["end_at"]) if moved else original + duration
+        if begin < end and finish > start:
+            found.append(
+                {
+                    "event_id": event["id"],
+                    "title": event["title"],
+                    "occurrence": key,
+                    "start_at": begin.isoformat(),
+                    "end_at": finish.isoformat(),
+                    "moved": bool(moved),
+                }
+            )
+    return sorted(found, key=lambda o: o["start_at"])
+
+
+def is_occurrence(event: dict[str, Any], original: datetime) -> bool:
+    for when in series_starts(event):
+        if when == original:
+            return True
+        if when > original:
+            return False
+    return False
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote src/assistant/recurrence.py
+
+--- STEP 4.11: src/assistant/retention.py - CHANGED in M3 (replaces the old file), 108 lines. forgets remembered request keys after 1 day
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/retention.py' @'
+"""How long data is kept. Plain-language rules (also in docs/data-rules.md):
+
+1. Trash: anything you delete stays in the trash for `trash_days` (default 30), then it is
+   removed for good, together with its history. A deleted project takes its tasks with it;
+   its notes and events are kept and simply lose the link to the project.
+2. History: old versions are kept for `history_days` (default 365). The newest 10 versions
+   of every record are always kept, however old.
+3. Memories with an expiry date are removed once that date has passed.
+4. Empty conversations (no messages) older than `trash_days` are removed as scraps.
+5. Remembered request keys (safe retries, M3) are forgotten after 1 day.
+Everything else (projects, tasks, notes, events, workflows, conversations with messages)
+is kept until you delete it. preview() shows what the next clean-up would remove.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any
+
+from . import db
+from .store import KINDS, Store
+
+KEEP_VERSIONS = 10
+
+
+def _rules(trash_days: int, history_days: int, now: datetime) -> list[tuple[str, str, str, tuple[Any, ...]]]:
+    trash_cutoff = (now - timedelta(days=trash_days)).isoformat()
+    history_cutoff = (now - timedelta(days=history_days)).isoformat()
+    rules = [
+        (f"in the trash for more than {trash_days} days", kind, "deleted_at < ?", (trash_cutoff,)) for kind in KINDS
+    ]
+    rules.append(("expired memory", "memory", "expires_at < ? AND deleted_at IS NULL", (now.isoformat(),)))
+    rules.append(
+        (
+            f"empty conversation older than {trash_days} days",
+            "conversation",
+            "created_at < ? AND deleted_at IS NULL AND id NOT IN (SELECT conversation_id FROM messages)",
+            (trash_cutoff,),
+        )
+    )
+    rules.append(("old history", "history", "changed_at < ?", (history_cutoff,)))
+    return rules
+
+
+_OLD_VERSIONS = (
+    "SELECT id FROM history WHERE changed_at < ? AND id NOT IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+    f"(PARTITION BY kind, record_id ORDER BY version DESC) AS n FROM history) WHERE n <= {KEEP_VERSIONS})"
+)
+
+
+def preview(store: Store, trash_days: int, history_days: int) -> list[dict[str, Any]]:
+    """Everything the next clean-up would remove, with the rule that removes it."""
+    found = []
+    for reason, kind, where, args in _rules(trash_days, history_days, store.clock()):
+        if kind == "history":
+            n = len(store.conn.execute(_OLD_VERSIONS, args).fetchall())
+            if n:
+                found.append({"reason": reason, "kind": "history", "id": f"{n} old versions"})
+            continue
+        for row in store.conn.execute(f"SELECT id FROM {KINDS[kind].table} WHERE {where}", args):
+            found.append({"reason": reason, "kind": kind, "id": row["id"]})
+    keys = store.conn.execute(
+        "SELECT COUNT(*) FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)
+    ).fetchone()[0]
+    if keys:
+        found.append({"reason": "request key older than 1 day", "kind": "request key", "id": f"{keys} keys"})
+    return found
+
+
+def _key_cutoff(store: Store) -> str:
+    return (store.clock() - timedelta(days=1)).isoformat()
+
+
+def purge(store: Store, trash_days: int, history_days: int) -> dict[str, int]:
+    """Apply the rules in one transaction (all or nothing). Returns how many items went, per kind."""
+    removed: dict[str, int] = {}
+    with store._lock, db.transaction(store.conn):
+        for _, kind, where, args in _rules(trash_days, history_days, store.clock()):
+            if kind == "history":
+                ids = [r[0] for r in store.conn.execute(_OLD_VERSIONS, args)]
+                store.conn.executemany("DELETE FROM history WHERE id = ?", [(i,) for i in ids])
+                if ids:
+                    removed["history"] = len(ids)
+                continue
+            table = KINDS[kind].table
+            ids = [r[0] for r in store.conn.execute(f"SELECT id FROM {table} WHERE {where}", args)]
+            for record_id in ids:
+                if kind == "conversation":
+                    for (msg,) in store.conn.execute("SELECT id FROM messages WHERE conversation_id = ?", (record_id,)):
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'message' AND record_id = ?", (msg,))
+                if kind == "project":  # tasks go with their project (ON DELETE CASCADE): forget them too
+                    tasks = [
+                        r[0] for r in store.conn.execute("SELECT id FROM tasks WHERE project_id = ?", (record_id,))
+                    ]
+                    if tasks:
+                        removed["task"] = removed.get("task", 0) + len(tasks)
+                    for task in tasks:
+                        store.conn.execute("DELETE FROM history WHERE kind = 'task' AND record_id = ?", (task,))
+                        store.conn.execute("DELETE FROM search_index WHERE kind = 'task' AND record_id = ?", (task,))
+                store.conn.execute(f"DELETE FROM {table} WHERE id = ?", (record_id,))
+                store.conn.execute("DELETE FROM history WHERE kind = ? AND record_id = ?", (kind, record_id))
+                store.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+            if ids:
+                removed[kind] = removed.get(kind, 0) + len(ids)
+        keys = store.conn.execute("DELETE FROM idempotency WHERE created_at < ?", (_key_cutoff(store),)).rowcount
+        if keys:
+            removed["request key"] = keys
+    return removed
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote src/assistant/retention.py
+
+--- STEP 4.12: src/assistant/services.py - NEW, 240 lines. the service layer: all application rules for calendar, tasks, notes, files
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/services.py' @'
+"""Service layer: the application rules for calendar, tasks, notes and files, however they are called.
+
+The HTTP API (api.py) is a thin layer over this; later milestones (agents) call it directly.
+Rules enforced here, never in the transport:
+- every change to an existing record needs the version the caller last saw (stale-copy protection);
+- event times need a time zone; series rules and exceptions follow recurrence.py;
+- a new or moved event reports the events it clashes with (it is still saved: double-booking is allowed);
+- every file operation is confined to the user's workspaces (workspace.py);
+- hooks are told about task and event changes after they are saved.
+Errors are ServiceError subclasses with a stable code; api.py turns them into HTTP responses.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from . import recurrence
+from .hooks import Hooks
+from .settings import Settings
+from .store import ConflictError, NotFoundError, Store
+from .workspace import OutsideWorkspace, resolve
+
+KINDS = ("task", "event", "note")
+CLASH_HORIZON = timedelta(days=90)
+SERIES_FIELDS = {"start_at", "end_at", "timezone", "recurrence"}
+
+
+class ServiceError(Exception):
+    status, code = 400, "bad_request"
+
+    def __init__(self, message: str, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details or {}
+
+
+class NotFound(ServiceError):
+    status, code = 404, "not_found"
+
+
+class Invalid(ServiceError):
+    status, code = 422, "invalid_input"
+
+
+class Forbidden(ServiceError):
+    status, code = 403, "outside_workspace"
+
+
+class Conflict(ServiceError):
+    status, code = 409, "conflict"
+
+
+def _aware(value: Any, name: str) -> datetime:
+    when = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    if when.tzinfo is None:
+        raise Invalid(f"{name} must include a time zone, e.g. 2026-12-16T09:00:00+05:30")
+    return when.astimezone(UTC)
+
+
+class Services:
+    def __init__(self, store: Store, settings: Callable[[], Settings], hooks: Hooks) -> None:
+        self.store, self.settings, self.hooks = store, settings, hooks
+
+    # ------------------------------------------------------------------ records (tasks, events, notes)
+    def _call(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except NotFoundError as exc:
+            raise NotFound(str(exc)) from None
+        except ConflictError as exc:
+            fields = {f: {"yours": mine, "saved": saved} for f, (mine, saved) in exc.fields.items()}
+            raise Conflict(f"{exc} - reload it and try again", {"fields": fields, "current": exc.current}) from None
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
+
+    def _kind(self, kind: str) -> str:
+        if kind not in KINDS:
+            raise NotFound(f"unknown kind {kind!r}")
+        return kind
+
+    def _event_values(self, values: dict[str, Any], current: dict[str, Any] | None = None) -> dict[str, Any]:
+        if "exceptions" in values:
+            raise Invalid("exceptions are changed one occurrence at a time (move or cancel an occurrence)")
+        if "timezone" in values:
+            try:
+                ZoneInfo(values["timezone"])
+            except (ZoneInfoNotFoundError, ValueError, TypeError, OSError):
+                raise Invalid(f"unknown time zone {values['timezone']!r}, e.g. Europe/London") from None
+        if "recurrence" in values:
+            values["recurrence"] = self._call(recurrence.validate, values["recurrence"])
+        if current is not None and SERIES_FIELDS & values.keys() and current.get("recurrence"):
+            values["exceptions"] = {}  # the series moved: old one-off changes no longer line up
+        return values
+
+    def clashes(self, event: dict[str, Any]) -> list[dict[str, Any]]:
+        """Other events overlapping this one within the next CLASH_HORIZON (series included)."""
+        start = datetime.fromisoformat(event["start_at"])
+        mine = recurrence.occurrences(event, start, start + CLASH_HORIZON)
+        found = []
+        for other in self.store.list("event"):
+            if other["id"] == event["id"]:
+                continue
+            for theirs in recurrence.occurrences(other, start, start + CLASH_HORIZON):
+                if any(o["start_at"] < theirs["end_at"] and theirs["start_at"] < o["end_at"] for o in mine):
+                    found.append(theirs)
+        return sorted(found, key=lambda o: o["start_at"])[:20]
+
+    def _done(self, kind: str, record: dict[str, Any], change: str) -> dict[str, Any]:
+        if kind in ("task", "event"):
+            self.hooks.emit(f"{kind}.{change}", record)
+        if kind == "event" and change != "deleted":
+            record = {**record, "clashes": self.clashes(record)}
+        return record
+
+    def create(self, kind: str, values: dict[str, Any]) -> dict[str, Any]:
+        if self._kind(kind) == "event":
+            values = self._event_values(dict(values))
+        return self._done(kind, self._call(self.store.create, kind, **values), "created")
+
+    def get(self, kind: str, record_id: str) -> dict[str, Any]:
+        return self._call(self.store.get, self._kind(kind), record_id)
+
+    def list(self, kind: str, **filters: Any) -> list[dict[str, Any]]:
+        return self._call(self.store.list, self._kind(kind), **{k: v for k, v in filters.items() if v is not None})
+
+    def update(self, kind: str, record_id: str, version: int, changes: dict[str, Any]) -> dict[str, Any]:
+        """version = the version the caller last saw. Changes by others to other fields are merged;
+        the same field changed by someone else -> Conflict with both values (nothing is saved)."""
+        if not changes:
+            raise Invalid("nothing to change")
+        if self._kind(kind) == "event":
+            changes = self._event_values(dict(changes), self.get(kind, record_id))
+        record = self._call(self.store.update, kind, record_id, expected_version=version, **changes)
+        return self._done(kind, record, "updated")
+
+    def delete(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        """Moves to the trash; refused if the record changed since `version`."""
+        record = self.get(kind, record_id)
+        affected = self._call(self.store.delete, kind, record_id, expected_version=version)
+        self._done(kind, {**record, "deleted": True}, "deleted")
+        return affected
+
+    def history(self, kind: str, record_id: str) -> list[dict[str, Any]]:
+        """All saved versions, also for a record in the trash (so it can be looked at before restoring)."""
+        versions = self.store.history(self._kind(kind), record_id)
+        if not versions:
+            raise NotFound(f"{kind} {record_id} not found")
+        return versions
+
+    def restore_version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        return self._done(kind, self._call(self.store.restore_version, self._kind(kind), record_id, version), "updated")
+
+    def search(self, text: str) -> list[dict[str, Any]]:
+        return self.store.search(text)
+
+    # ------------------------------------------------------------------ calendar
+    def agenda(self, start: Any, end: Any) -> list[dict[str, Any]]:
+        """Every occurrence (series expanded, exceptions applied) overlapping [start, end)."""
+        begin, finish = _aware(start, "start"), _aware(end, "end")
+        if not timedelta(0) < finish - begin <= timedelta(days=366):
+            raise Invalid("end must be after start, at most 366 days later")
+        found = [o for e in self.store.list("event") for o in recurrence.occurrences(e, begin, finish)]
+        return sorted(found, key=lambda o: o["start_at"])
+
+    def change_occurrence(
+        self,
+        event_id: str,
+        occurrence: str,
+        version: int,
+        start_at: Any = None,
+        end_at: Any = None,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        """Move or cancel ONE occurrence of a repeating event; the rest of the series is unchanged."""
+        event = self.get("event", event_id)
+        original = _aware(occurrence, "occurrence")
+        if not event.get("recurrence") or not recurrence.is_occurrence(event, original):
+            raise NotFound(f"{occurrence} is not an occurrence of this event")
+        exceptions = dict(event.get("exceptions") or {})
+        if cancel:
+            exceptions[original.isoformat()] = None
+        else:
+            if start_at is None or end_at is None:
+                raise Invalid("give start_at and end_at to move an occurrence, or cancel: true")
+            begin, finish = _aware(start_at, "start_at"), _aware(end_at, "end_at")
+            if finish < begin or abs(begin - original) > recurrence.MAX_MOVE:
+                raise Invalid("an occurrence must end after it starts and move by at most 30 days")
+            exceptions[original.isoformat()] = {"start_at": begin.isoformat(), "end_at": finish.isoformat()}
+        record = self._call(self.store.update, "event", event_id, expected_version=version, exceptions=exceptions)
+        return self._done("event", record, "updated")
+
+    # ------------------------------------------------------------------ files (always inside a workspace)
+    def _path(self, workspace: str, path: str) -> Any:
+        try:
+            return resolve(self.settings().workspaces, workspace, path)
+        except OutsideWorkspace as exc:
+            raise Forbidden(str(exc)) from None
+
+    def workspaces(self) -> list[dict[str, str]]:
+        return [{"name": w.name, "path": str(w)} for w in self.settings().workspaces]
+
+    def list_files(self, workspace: str, path: str = "") -> list[dict[str, Any]]:
+        folder = self._path(workspace, path)
+        if not folder.is_dir():
+            raise NotFound(f"folder {path!r} not found in {workspace!r}")
+        return [
+            {"name": p.name, "folder": p.is_dir(), "bytes": p.stat().st_size if p.is_file() else None}
+            for p in sorted(folder.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        ]
+
+    def read_file(self, workspace: str, path: str) -> str:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        if target.stat().st_size > self.settings().max_request_bytes:
+            raise Invalid("file is larger than max_request_bytes")
+        try:
+            return target.read_bytes().decode("utf-8")  # exactly as stored, line endings included
+        except UnicodeDecodeError:
+            raise Invalid("only UTF-8 text files can be read through the API") from None
+
+    def write_file(self, workspace: str, path: str, content: str) -> dict[str, Any]:
+        target = self._path(workspace, path)
+        if target.is_dir():
+            raise Invalid(f"{path!r} is a folder")
+        if not target.parent.is_dir():
+            raise NotFound(f"folder for {path!r} does not exist in {workspace!r}")
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(content, encoding="utf-8", newline="")
+        os.replace(tmp, target)  # all or nothing
+        return {"workspace": workspace, "path": path, "bytes": target.stat().st_size}
+
+    def delete_file(self, workspace: str, path: str) -> None:
+        target = self._path(workspace, path)
+        if not target.is_file():
+            raise NotFound(f"file {path!r} not found in {workspace!r}")
+        target.unlink()
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote src/assistant/services.py
+
+--- STEP 9: end of part 1 of 2
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 1 OF 2 FINISHED - now run part 2 (M3-instructions-part2-of-2.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 1 OF 2 FINISHED - now run part 2 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M2 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M3-backup-<date> (Step 2).
+
+END OF FILE

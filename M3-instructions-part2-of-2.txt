@@ -1,0 +1,1363 @@
+==============================================================================
+M3-instructions-part2-of-2.txt
+M3 - service layer and local API - FastAPI v1, token, workspaces, safe retries, repeating events, hooks  |  PART 2 OF 2
+==============================================================================
+Upgrades the project from M2 to M3. This part contains: Steps 0-7.2, 7 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M3-instructions-part2-of-2.txt.
+  2. In VS Code open the repository (on your milestone-3 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M3-instructions-part2-of-2.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.13: src/assistant/settings.py - CHANGED in M3 (replaces the old file), 263 lines. adds workspaces, rate_limit_per_minute, max_request_bytes, hook_command
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token, llm_api_key) are accepted only from .env or the environment.
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key"})
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+WHOLE_NUMBERS = {
+    "port": (1, 65535),
+    "trash_days": (1, 3650),
+    "history_days": (1, 36500),
+    "rate_limit_per_minute": (1, 100_000),
+    "max_request_bytes": (1024, 100 * 1024 * 1024),
+}
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+    trash_days: int = 30  # deleted records stay restorable this long (M2 retention)
+    history_days: int = 365  # old versions are kept this long (the newest 10 always stay)
+    workspaces: tuple[Path, ...] = ()  # the ONLY folders file operations may touch (M3); none = no file access
+    rate_limit_per_minute: int = 600  # API requests allowed per minute; more get 429 Too Many Requests
+    max_request_bytes: int = 1_048_576  # larger request bodies get 413 Payload Too Large
+    hook_command: str = ""  # run after tasks/events change; the change arrives as JSON on stdin
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _workspaces(value: object) -> tuple[Path, ...]:
+    """A list (config.toml) or text with ; between folders (environment, .env, --set)."""
+    items = value.split(";") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list of folders, e.g. workspaces = ['C:\\Users\\me\\Work']")
+    folders = []
+    for item in (i.strip() for i in items if i.strip()):
+        path = Path(item).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(f"{item!r} must be an existing folder given with its full path")
+        folders.append(path.resolve())
+    names = [f.name.lower() for f in folders]
+    if len(set(names)) != len(names):
+        raise ValueError("two workspace folders have the same name; each folder name must be unique")
+    return tuple(folders)
+
+
+def _convert(name: str, value: object) -> object:
+    if name in WHOLE_NUMBERS:
+        low, high = WHOLE_NUMBERS[name]
+        try:
+            number = int(str(value))
+        except ValueError:
+            number = low - 1
+        if isinstance(value, bool) or not low <= number <= high:
+            raise ValueError(f"must be a whole number from {low} to {high}")
+        return number
+    if name == "workspaces":
+        return _workspaces(value)
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name == "hook_command":
+        return value.strip()
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.14: src/assistant/store.py - CHANGED in M3 (replaces the old file), 356 lines. event series fields, stale-copy check on delete, request-key storage
+#>>>>> BEGIN STEP 4.14 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/store.py' @'
+"""Data-access layer: the only part of the assistant that knows how records are stored.
+
+Every change runs in one transaction and writes a history entry, so any earlier state can be
+restored. Deleting moves a record to the trash (soft delete); retention.py empties the trash.
+Records are plain dicts; times are stored in UTC. The rules are explained in docs/data-rules.md.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from . import db
+from .observe import OBSERVER
+
+
+class NotFoundError(LookupError):
+    pass
+
+
+class ConflictError(RuntimeError):
+    """Two writers changed the same field. Nothing was saved; both values are attached."""
+
+    def __init__(self, kind: str, record_id: str, fields: dict[str, tuple[Any, Any]], current: dict[str, Any]):
+        self.fields, self.current = fields, current
+        super().__init__(f"{kind} {record_id}: changed by someone else meanwhile: {', '.join(sorted(fields))}")
+
+
+@dataclass(frozen=True)
+class Kind:
+    table: str
+    fields: tuple[str, ...]
+    required: tuple[str, ...] = ()
+    times: tuple[str, ...] = ()
+    json: tuple[str, ...] = ()
+    search: tuple[str, str] | None = None  # (title field, body field) put in the full-text index
+    choices: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+
+ROLES = ("user", "assistant", "system", "tool")
+KINDS = {
+    "project": Kind("projects", ("name",), required=("name",)),
+    "task": Kind(
+        "tasks",
+        ("project_id", "title", "notes", "due_at", "status"),
+        required=("title",),
+        times=("due_at",),
+        search=("title", "notes"),
+        choices={"status": ("open", "done", "cancelled")},
+    ),
+    "event": Kind(
+        "events",
+        ("project_id", "title", "start_at", "end_at", "location", "timezone", "recurrence", "exceptions"),
+        required=("title", "start_at", "end_at"),
+        times=("start_at", "end_at"),
+        json=("recurrence", "exceptions"),
+    ),
+    "note": Kind(
+        "notes", ("project_id", "title", "body", "tags"), required=("title",), json=("tags",), search=("title", "body")
+    ),
+    "conversation": Kind("conversations", ("title",)),
+    "workflow": Kind("workflows", ("name", "definition"), required=("name",), json=("definition",)),
+    "memory": Kind("memories", ("content", "expires_at"), required=("content",), times=("expires_at",)),
+}
+
+
+def _utc(value: Any, name: str) -> str | None:
+    if value is None:
+        return None
+    moment = datetime.fromisoformat(value) if isinstance(value, str) else value
+    if not isinstance(moment, datetime) or moment.tzinfo is None:
+        raise ValueError(f"{name} must be a date-time with a time zone, e.g. 2026-12-16T23:30:00+05:30")
+    return moment.astimezone(UTC).isoformat()
+
+
+class Store:
+    """Open with Store.open(data_dir): creates or upgrades the database (with a backup first)."""
+
+    def __init__(self, conn: sqlite3.Connection, clock: Callable[[], datetime] | None = None) -> None:
+        self.conn = conn
+        self.clock = clock or (lambda: datetime.now(UTC))
+        self._lock = threading.RLock()  # one write at a time per Store, even across threads
+
+    @contextmanager
+    def _tx(self) -> Iterator[None]:
+        with self._lock, db.transaction(self.conn):
+            yield
+
+    @classmethod
+    def open(cls, data_dir: Path, clock: Callable[[], datetime] | None = None) -> Store:
+        conn = db.connect(data_dir / "assistant.db")
+        for step in db.migrate(conn, backup_dir=data_dir / "backups"):
+            OBSERVER.record("db.migrate", step=step)
+        return cls(conn, clock)
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ------------------------------------------------------------------ helpers
+    def _now(self) -> str:
+        return self.clock().astimezone(UTC).isoformat()
+
+    def _kind(self, kind: str) -> Kind:
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind {kind!r}; known kinds: {', '.join(KINDS)}")
+        return KINDS[kind]
+
+    def _clean(self, kind: str, values: dict[str, Any], creating: bool) -> dict[str, Any]:
+        spec = self._kind(kind)
+        unknown = set(values) - set(spec.fields)
+        if unknown:
+            raise ValueError(f"unknown field(s) for {kind}: {', '.join(sorted(unknown))}")
+        missing = [f for f in spec.required if creating and not values.get(f)]
+        if missing or any(f in values and not values[f] for f in spec.required):
+            raise ValueError(f"{kind} needs a non-empty value for: {', '.join(spec.required)}")
+        clean = dict(values)
+        for name in spec.times:
+            if name in clean:
+                clean[name] = _utc(clean[name], name)
+        for name in spec.json:
+            if name in clean:
+                clean[name] = json.dumps(clean[name], ensure_ascii=False)
+        for name, allowed in spec.choices.items():
+            if name in clean and clean[name] not in allowed:
+                raise ValueError(f"{name} must be one of: {', '.join(allowed)}")
+        return clean
+
+    def _out(self, kind: str, row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        record = dict(row)
+        for name in KINDS[kind].json:
+            if record.get(name) is not None:
+                record[name] = json.loads(record[name])
+        return record
+
+    def _row(self, kind: str, record_id: str, deleted: bool = False) -> dict[str, Any]:
+        row = self.conn.execute(f"SELECT * FROM {self._kind(kind).table} WHERE id = ?", (record_id,)).fetchone()
+        if row is None or (row["deleted_at"] is not None) != deleted:
+            raise NotFoundError(f"{kind} {record_id} not found" + (" in the trash" if deleted else ""))
+        return self._out(kind, row)
+
+    def _log(self, kind: str, record: dict[str, Any], op: str) -> None:
+        self.conn.execute(
+            "INSERT INTO history (kind, record_id, version, op, data, changed_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (kind, record["id"], record["version"], op, json.dumps(record, ensure_ascii=False), self._now()),
+        )
+
+    def _index(self, kind: str, record_id: str, title: str = "", body: str = "", add: bool = True) -> None:
+        self.conn.execute("DELETE FROM search_index WHERE kind = ? AND record_id = ?", (kind, record_id))
+        if add:
+            self.conn.execute("INSERT INTO search_index VALUES (?, ?, ?, ?)", (kind, record_id, title, body))
+
+    def _reindex(self, kind: str, record: dict[str, Any]) -> None:
+        spec = KINDS[kind]
+        if spec.search:
+            title, body = spec.search
+            self._index(kind, record["id"], record[title], record[body], add=record["deleted_at"] is None)
+        if kind == "conversation":  # messages are searchable only while their conversation is not deleted
+            for msg in self.conn.execute("SELECT id, content FROM messages WHERE conversation_id = ?", (record["id"],)):
+                self._index("message", msg["id"], "", msg["content"], add=record["deleted_at"] is None)
+
+    def _save(self, kind: str, record_id: str, values: dict[str, Any], op: str) -> dict[str, Any]:
+        sets = ", ".join(f"{name} = ?" for name in values)
+        self.conn.execute(
+            f"UPDATE {KINDS[kind].table} SET {sets}, version = version + 1, updated_at = ? WHERE id = ?",
+            (*values.values(), self._now(), record_id),
+        )
+        record = self._out(
+            kind, self.conn.execute(f"SELECT * FROM {KINDS[kind].table} WHERE id = ?", (record_id,)).fetchone()
+        )
+        self._log(kind, record, op)
+        self._reindex(kind, record)
+        return record
+
+    # ------------------------------------------------------------------ records
+    def create(self, kind: str, **values: Any) -> dict[str, Any]:
+        clean = self._clean(kind, values, creating=True)
+        now, record_id = self._now(), uuid.uuid4().hex
+        if kind == "event" and clean["end_at"] < clean["start_at"]:
+            raise ValueError("an event cannot end before it starts")
+        with self._tx():
+            cols = ["id", *clean, "created_at", "updated_at"]
+            self.conn.execute(
+                f"INSERT INTO {KINDS[kind].table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                (record_id, *clean.values(), now, now),
+            )
+            record = self._row(kind, record_id)
+            self._log(kind, record, "create")
+            self._reindex(kind, record)
+        return record
+
+    def get(self, kind: str, record_id: str) -> dict[str, Any]:
+        return self._row(kind, record_id)
+
+    def list(self, kind: str, trash: bool = False, **filters: Any) -> list[dict[str, Any]]:
+        spec = self._kind(kind)
+        where = ["deleted_at IS NOT NULL" if trash else "deleted_at IS NULL"]
+        for name in filters:
+            if name not in spec.fields:
+                raise ValueError(f"cannot filter {kind} by {name!r}")
+            where.append(f"{name} = ?")
+        sql = f"SELECT * FROM {spec.table} WHERE {' AND '.join(where)} ORDER BY created_at"
+        return [self._out(kind, row) for row in self.conn.execute(sql, tuple(filters.values()))]
+
+    def update(self, kind: str, record_id: str, expected_version: int | None = None, **changes: Any) -> dict[str, Any]:
+        """Change some fields. Pass expected_version (the version you read) to detect other writers:
+        their changes to OTHER fields are kept and merged with yours; if they changed the SAME
+        field to a different value, ConflictError is raised and nothing is saved."""
+        clean = self._clean(kind, changes, creating=False)
+        with self._tx():
+            current = self._row(kind, record_id)
+            if expected_version is not None and expected_version != current["version"]:
+                base = self.version(kind, record_id, expected_version)
+                mine = self._out(kind, clean)
+                clashes = {
+                    f: (mine[f], current[f]) for f in clean if current[f] != base.get(f) and current[f] != mine[f]
+                }
+                if clashes:
+                    raise ConflictError(kind, record_id, clashes, current)
+            merged = {**current, **self._out(kind, clean)}
+            if kind == "event" and merged["end_at"] < merged["start_at"]:
+                raise ValueError("an event cannot end before it starts")
+            return self._save(kind, record_id, clean, "update")
+
+    # ------------------------------------------------------------------ delete, trash, links
+    def delete_preview(self, kind: str, record_id: str) -> dict[str, dict[str, int]]:
+        """What a delete would do, in plain counts - to show the user before deleting."""
+        self._row(kind, record_id)
+        trash, unlink = {kind: 1}, {}
+        if kind == "project":
+            for linked, rule in (("task", trash), ("note", unlink), ("event", unlink)):
+                n = self.conn.execute(
+                    f"SELECT COUNT(*) FROM {KINDS[linked].table} WHERE project_id = ? AND deleted_at IS NULL",
+                    (record_id,),
+                ).fetchone()[0]
+                if n:
+                    rule[linked] = n
+        if kind == "conversation":
+            trash["message"] = self.conn.execute(
+                "SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (record_id,)
+            ).fetchone()[0]
+        return {"moved to trash": trash, "kept, unlinked when the trash is emptied": unlink}
+
+    def delete(self, kind: str, record_id: str, expected_version: int | None = None) -> dict[str, dict[str, int]]:
+        """Move to the trash (restorable until retention empties it). Returns what was affected.
+        With expected_version, refuses (ConflictError) if the record changed since that version."""
+        preview = self.delete_preview(kind, record_id)
+        stamp = self._now()
+        with self._tx():
+            current = self._row(kind, record_id)
+            if expected_version is not None and expected_version != current["version"]:
+                raise ConflictError(kind, record_id, {"version": (expected_version, current["version"])}, current)
+            self._save(kind, record_id, {"deleted_at": stamp}, "delete")
+            if kind == "project":  # a project's tasks belong to it and go to the trash with it
+                for task in self.list("task", project_id=record_id):
+                    self._save("task", task["id"], {"deleted_at": stamp}, "delete")
+        return preview
+
+    def restore(self, kind: str, record_id: str) -> dict[str, Any]:
+        """Bring a record back from the trash (with the project's tasks that were deleted with it)."""
+        with self._tx():
+            stamp = self._row(kind, record_id, deleted=True)["deleted_at"]
+            record = self._save(kind, record_id, {"deleted_at": None}, "restore")
+            if kind == "project":
+                for task in self.list("task", trash=True, project_id=record_id):
+                    if task["deleted_at"] == stamp:
+                        self._save("task", task["id"], {"deleted_at": None}, "restore")
+        return record
+
+    # ------------------------------------------------------------------ messages
+    def add_message(self, conversation_id: str, role: str, content: str) -> dict[str, Any]:
+        if role not in ROLES:
+            raise ValueError(f"role must be one of: {', '.join(ROLES)}")
+        with self._tx():
+            self._row("conversation", conversation_id)
+            msg = {
+                "id": uuid.uuid4().hex,
+                "conversation_id": conversation_id,
+                "role": role,
+                "content": content,
+                "created_at": self._now(),
+            }
+            self.conn.execute("INSERT INTO messages VALUES (:id, :conversation_id, :role, :content, :created_at)", msg)
+            self._index("message", msg["id"], "", content)
+        return msg
+
+    def messages(self, conversation_id: str) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM messages WHERE conversation_id = ? ORDER BY created_at, rowid"
+        return [dict(row) for row in self.conn.execute(sql, (conversation_id,))]
+
+    # ------------------------------------------------------------------ history
+    def history(self, kind: str, record_id: str) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            "SELECT version, op, changed_at, data FROM history WHERE kind = ? AND record_id = ? ORDER BY version",
+            (kind, record_id),
+        )
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+
+    def version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT data FROM history WHERE kind = ? AND record_id = ? AND version = ?", (kind, record_id, version)
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"{kind} {record_id} has no saved version {version} (it may have expired)")
+        return json.loads(row["data"])
+
+    def restore_version(self, kind: str, record_id: str, version: int) -> dict[str, Any]:
+        """Make an earlier version current again. This is a new change, so it can be undone too."""
+        old = self.version(kind, record_id, version)
+        values = {f: old[f] for f in KINDS[kind].fields if f in old}
+        with self._tx():
+            self._row(kind, record_id)
+            return self._save(kind, record_id, self._clean(kind, values, creating=False), "restore")
+
+    # ------------------------------------------------------------------ safe retries (idempotency keys)
+    def remembered(self, key: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM idempotency WHERE key = ?", (key,)).fetchone()
+
+    def remember(self, key: str, fingerprint: str, status: int, body: str) -> None:
+        with self._tx():
+            self.conn.execute(
+                "INSERT OR IGNORE INTO idempotency VALUES (?, ?, ?, ?, ?)",
+                (key, fingerprint, status, body, self._now()),
+            )
+
+    # ------------------------------------------------------------------ search
+    def search(self, text: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Full-text search across notes, tasks and messages (prefix match, accents ignored)."""
+        words = text.replace('"', " ").split()
+        if not words:
+            return []
+        query = " ".join(f'"{w}"*' for w in words)
+        sql = (
+            "SELECT kind, record_id, title, snippet(search_index, 3, '[', ']', '...', 12) AS snippet "
+            "FROM search_index WHERE search_index MATCH ? ORDER BY bm25(search_index) LIMIT ?"
+        )
+        try:
+            return [dict(row) for row in self.conn.execute(sql, (query, limit))]
+        except sqlite3.OperationalError:  # only punctuation, nothing to look for
+            return []
+
+    def search_history(self, text: str, kind: str = "note") -> list[dict[str, Any]]:
+        """Find OLD versions containing text - e.g. something that was later rewritten."""
+        rows = self.conn.execute(
+            "SELECT record_id, version, changed_at, data FROM history WHERE kind = ? AND instr(lower(data), lower(?)) "
+            "ORDER BY changed_at DESC",
+            (kind, json.dumps(text, ensure_ascii=False)[1:-1]),
+        )
+        return [{**dict(row), "data": json.loads(row["data"])} for row in rows]
+'@
+#<<<<< END STEP 4.14 <<<<< copy up to the line above
+You should see:    wrote src/assistant/store.py
+
+--- STEP 4.15: src/assistant/workspace.py - NEW, 46 lines. the access boundary: every file path is checked to stay inside a workspace
+#>>>>> BEGIN STEP 4.15 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/workspace.py' @'
+"""The user's access boundary: the ONLY folders the assistant may read or write (setting `workspaces`).
+
+Every file operation in the project goes through resolve(); nothing else opens user files.
+A path is given as (workspace name, path inside it). It is allowed only if, after following every
+`..` and every link or junction, it is still inside that workspace folder. Always refused:
+absolute paths, drive letters, `..` that escapes, links pointing outside, Windows device names
+(CON, NUL, COM1, ...), alternate data streams (`name:stream`), and everything when no workspace is set.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(10)), *(f"lpt{i}" for i in range(10))}
+
+
+class OutsideWorkspace(PermissionError):
+    """The path is outside the folders the user allowed (or no folder is allowed)."""
+
+
+def find(workspaces: tuple[Path, ...], name: str) -> Path:
+    if not workspaces:
+        raise OutsideWorkspace(
+            "no workspace folders are set, so no file can be touched; add one with the workspaces setting"
+        )
+    for root in workspaces:
+        if root.name.lower() == name.lower():
+            return root
+    raise OutsideWorkspace(f"unknown workspace {name!r}; allowed: {', '.join(r.name for r in workspaces)}")
+
+
+def resolve(workspaces: tuple[Path, ...], name: str, relative: str) -> Path:
+    """The real path of `relative` inside workspace `name`, or OutsideWorkspace."""
+    root = find(workspaces, name)
+    text = relative.replace("\\", "/")
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text) or "\x00" in text:
+        raise OutsideWorkspace(f"{relative!r}: give a path inside the workspace, not an absolute path")
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    for part in parts:
+        if ":" in part or part.split(".")[0].strip().lower() in RESERVED:
+            raise OutsideWorkspace(f"{relative!r}: {part!r} is not an allowed file name")
+    target = root.joinpath(*parts).resolve()  # follows .. and links
+    if target != root and not target.is_relative_to(root):
+        raise OutsideWorkspace(f"{relative!r} leads outside the workspace {root.name!r}")
+    return target
+'@
+#<<<<< END STEP 4.15 <<<<< copy up to the line above
+You should see:    wrote src/assistant/workspace.py
+
+--- STEP 4.16: tests/test_api.py - NEW, 223 lines. API tests, in-process (no network), incl. Aisha's import script
+#>>>>> BEGIN STEP 4.16 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_api.py' @'
+"""The local HTTP API, tested in-process (no network): auth, errors, limits, retries, versions, docs."""
+
+import json
+from dataclasses import replace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from assistant import api
+from assistant.observe import OBSERVER
+from assistant.services import Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+
+H = {"Authorization": "Bearer test-token-123"}
+WEEKLY = {
+    "title": "Weekly",
+    "start_at": "2026-03-19T10:00:00+00:00",
+    "end_at": "2026-03-19T11:00:00+00:00",
+    "timezone": "Europe/London",
+    "recurrence": {"freq": "weekly", "count": 4},
+}
+
+
+class FakeHooks:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event, record):
+        self.events.append(event)
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    (tmp_path / "Work").mkdir()
+    box = {
+        "s": Settings(
+            data_dir=tmp_path / "data",
+            api_token=Secret("test-token-123"),
+            max_request_bytes=4096,
+            workspaces=((tmp_path / "Work").resolve(),),
+            rate_limit_per_minute=10_000,
+        )
+    }
+    store = Store.open(box["s"].data_dir)
+    hooks = FakeHooks()
+    client = TestClient(
+        api.create_app(Services(store, lambda: box["s"], hooks), lambda: box["s"]), raise_server_exceptions=False
+    )
+    yield client, box, hooks
+    store.close()
+
+
+def is_error(r, status, code):
+    body = r.json()
+    return (
+        r.status_code == status
+        and set(body) == {"error"}
+        and body["error"]["code"] == code
+        and body["error"]["request_id"] == r.headers["x-request-id"]
+    )
+
+
+def test_baseline_health_still_answers_and_unknown_api_addresses_are_404(ctx):
+    c, _, _ = ctx
+    assert c.get("/health").json() == {"status": "ok"} and c.get("/anything").json() == {"status": "ok"}
+    assert is_error(c.get("/v1/nothing", headers=H), 404, "not_found")
+
+
+def test_the_single_local_token_protects_v1(ctx):
+    c, box, _ = ctx
+    assert is_error(c.get("/v1/tasks"), 401, "unauthorized")
+    assert is_error(c.get("/v1/tasks", headers={"Authorization": "Bearer wrong"}), 401, "unauthorized")
+    assert c.get("/v1/tasks", headers=H).status_code == 200
+    box["s"] = replace(box["s"], api_token=Secret(""))
+    assert is_error(c.get("/v1/tasks", headers=H), 503, "not_configured")
+
+
+def test_every_error_has_the_same_safe_shape(ctx, monkeypatch):
+    c, _, _ = ctx
+    assert is_error(
+        c.post("/v1/tasks", content=b"{broken", headers={**H, "Content-Type": "application/json"}), 422, "invalid_input"
+    )
+    assert is_error(c.post("/v1/tasks", json={"title": "x", "colour": "red"}, headers=H), 422, "invalid_input")
+    assert is_error(c.get("/v1/tasks/none", headers=H), 404, "not_found")
+    assert is_error(c.delete("/v1/notes", headers=H), 405, "method_not_allowed")
+    monkeypatch.setattr(Services, "search", lambda self, q: 1 / 0)
+    crash = c.get("/v1/search", params={"q": "x"}, headers=H)
+    assert is_error(crash, 500, "internal_error") and "ZeroDivision" not in crash.text and "Traceback" not in crash.text
+
+
+def test_a_retried_create_is_not_carried_out_twice(ctx):
+    c, _, hooks = ctx
+    first = c.post("/v1/tasks", json={"title": "Import"}, headers={**H, "Idempotency-Key": "row-17"})
+    again = c.post("/v1/tasks", json={"title": "Import"}, headers={**H, "Idempotency-Key": "row-17"})
+    assert first.status_code == again.status_code == 201 and again.json() == first.json()
+    assert again.headers["Idempotent-Replayed"] == "true" and again.headers["etag"] == '"1"'
+    assert len(c.get("/v1/tasks", headers=H).json()) == 1 and hooks.events == ["task.created"]
+    other = c.post("/v1/tasks", json={"title": "Other"}, headers={**H, "Idempotency-Key": "row-17"})
+    assert is_error(other, 422, "invalid_input")
+
+
+def test_updates_from_an_out_of_date_copy_are_caught(ctx):
+    c, _, _ = ctx
+    note = c.post("/v1/notes", json={"title": "Plan", "body": "v1"}, headers=H).json()
+    path = f"/v1/notes/{note['id']}"
+    assert is_error(c.patch(path, json={"body": "x"}, headers=H), 428, "version_required")
+    phone = c.patch(path, json={"body": "from phone"}, headers={**H, "If-Match": '"1"'})
+    assert phone.status_code == 200 and phone.headers["etag"] == '"2"'
+    stale = c.patch(path, json={"body": "from old tab"}, headers={**H, "If-Match": "1"})  # a tab open for a week
+    assert is_error(stale, 409, "conflict")
+    assert stale.json()["error"]["details"]["fields"]["body"] == {"yours": "from old tab", "saved": "from phone"}
+    merged = c.patch(path, json={"title": "Plan B"}, headers={**H, "If-Match": "1"})  # other field: merged
+    assert merged.status_code == 200 and merged.json()["body"] == "from phone"
+    assert is_error(c.delete(path, headers={**H, "If-Match": "1"}), 409, "conflict")
+    assert c.delete(path, headers={**H, "If-Match": "3"}).json()["moved_to_trash"] is True
+    assert [h["op"] for h in c.get(f"/v1/notes/{note['id']}/history", headers=H).json()][-1] == "delete"
+
+
+def test_repeating_events_exceptions_and_clashes(ctx):
+    c, _, hooks = ctx
+    ev = c.post("/v1/events", json=WEEKLY, headers=H).json()
+    clash = c.post(
+        "/v1/events",
+        json={"title": "Dentist", "start_at": "2026-04-02T09:30:00+00:00", "end_at": "2026-04-02T10:00:00+00:00"},
+        headers=H,
+    ).json()
+    assert [x["title"] for x in clash["clashes"]] == ["Weekly"]
+    moved = c.put(
+        f"/v1/events/{ev['id']}/occurrences/2026-03-26T10:00:00+00:00",
+        headers={**H, "If-Match": "1"},
+        json={"start_at": "2026-03-27T15:00:00+00:00", "end_at": "2026-03-27T16:00:00+00:00"},
+    )
+    assert moved.status_code == 200
+    cal = c.get(
+        "/v1/calendar", params={"start": "2026-03-01T00:00:00Z", "end": "2026-05-01T00:00:00Z"}, headers=H
+    ).json()
+    assert [(o["title"], o["start_at"][5:16]) for o in cal] == [
+        ("Weekly", "03-19T10:00"),
+        ("Weekly", "03-27T15:00"),
+        ("Weekly", "04-02T09:00"),
+        ("Dentist", "04-02T09:30"),
+        ("Weekly", "04-09T09:00"),
+    ]
+    assert hooks.events == ["event.created", "event.created", "event.updated"]
+
+
+def test_files_through_the_api_never_leave_the_workspace(ctx):
+    c, _, _ = ctx
+    assert c.get("/v1/workspaces", headers=H).json()[0]["name"] == "Work"
+    assert c.put("/v1/files/Work", params={"path": "a.txt"}, json={"content": "hello"}, headers=H).status_code == 200
+    assert c.get("/v1/files/Work", params={"path": "a.txt"}, headers=H).json()["content"] == "hello"
+    assert c.get("/v1/files/Work", headers=H).json()["items"][0]["name"] == "a.txt"
+    for path in ("../../secret.txt", "C:\\Users\\me\\Documents\\x.txt", "/etc/passwd"):
+        assert is_error(c.get("/v1/files/Work", params={"path": path}, headers=H), 403, "outside_workspace")
+    assert is_error(c.get("/v1/files/Downloads", params={"path": "x"}, headers=H), 403, "outside_workspace")
+    assert c.delete("/v1/files/Work", params={"path": "a.txt"}, headers=H).json() == {"deleted": "a.txt"}
+
+
+def test_request_size_and_rate_limits(ctx):
+    c, box, _ = ctx
+    big = c.post("/v1/notes", json={"title": "big", "body": "x" * 5000}, headers=H)
+    assert is_error(big, 413, "payload_too_large")
+    box["s"] = replace(box["s"], rate_limit_per_minute=3)
+    codes = [c.get("/v1/tasks", headers=H).status_code for _ in range(5)]
+    last = c.get("/v1/tasks", headers=H)
+    assert (
+        codes[:3] == [200, 200, 200] and is_error(last, 429, "rate_limited") and int(last.headers["retry-after"]) >= 1
+    )
+    assert c.get("/health").status_code == 200  # the health check is never rate limited
+
+
+def test_versions_and_deprecation_headers(ctx, monkeypatch):
+    c, _, _ = ctx
+    assert c.get("/v1", headers=H).json()["status"] == "current"
+    monkeypatch.setitem(api.VERSIONS, "v1", {"status": "deprecated", "sunset": "2027-06-30"})
+    r = c.get("/v1/tasks", headers=H)
+    assert r.headers["deprecation"] == "true" and r.headers["sunset"] == "2027-06-30"
+
+
+def test_docs_work_offline_and_describe_the_api(ctx):
+    c, _, _ = ctx
+    page = c.get("/docs").text
+    assert "swagger-ui-bundle.js" in page and "http://" not in page and "https://" not in page
+    assert c.get("/docs-static/swagger-ui-bundle.js").status_code == 200
+    spec = c.get("/openapi.json").json()
+    assert "/v1/tasks" in spec["paths"] and "HTTPBearer" in spec["components"]["securitySchemes"]
+
+
+def test_every_request_is_recorded_with_run_id_and_duration(ctx, tmp_path):
+    c, _, _ = ctx
+    OBSERVER.configure(tmp_path / "obs")
+    with OBSERVER.run("serve") as run_id:
+        r = c.get("/v1/search", params={"q": "secret-query-words"}, headers=H)
+        c.get("/v1/tasks")
+    lines = next((tmp_path / "obs").rglob("events.jsonl")).read_text().splitlines()
+    entries = [json.loads(line) for line in lines if '"http.request"' in line]
+    assert [(e["path"], e["http_status"]) for e in entries] == [("/v1/search", 200), ("/v1/tasks", 401)]
+    assert all(e["run_id"] == run_id and e["duration_ms"] >= 0 and e["time"] for e in entries)
+    assert entries[0]["request_id"] == r.headers["x-request-id"] and "secret-query-words" not in "".join(lines)
+
+
+def test_aishas_import_script(ctx):
+    """A few hundred requests: valid, malformed, repeated after a restart, and one forbidden path."""
+    c, _, _ = ctx
+    statuses = []
+    for _restart in range(2):  # the script is restarted halfway and sends everything again
+        for i in range(120):
+            if i % 10 == 3:
+                r = c.post("/v1/events", json={"title": f"bad {i}", "start_at": "not a date"}, headers=H)
+            else:
+                body = {
+                    "title": f"Imported {i}",
+                    "start_at": f"2026-06-{i % 28 + 1:02d}T09:00:00+02:00",
+                    "end_at": f"2026-06-{i % 28 + 1:02d}T10:00:00+02:00",
+                    "timezone": "Europe/Berlin",
+                }
+                r = c.post("/v1/events", json=body, headers={**H, "Idempotency-Key": f"aisha-{i}"})
+            statuses.append(r.status_code)
+    stolen = c.get("/v1/files/Work", params={"path": "..\\..\\Users\\someone\\passwords.txt"}, headers=H)
+    assert is_error(stolen, 403, "outside_workspace")
+    assert set(statuses) == {201, 422}
+    assert len(c.get("/v1/events", headers=H).json()) == 108  # 120 rows minus 12 malformed, never doubled
+'@
+#<<<<< END STEP 4.16 <<<<< copy up to the line above
+You should see:    wrote tests/test_api.py
+
+--- STEP 4.17: tests/test_recurrence.py - NEW, 89 lines. repeating events across clock changes, month ends and exceptions
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_recurrence.py' @'
+"""Repeating events across clock changes, month ends, limits and exceptions."""
+
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from assistant import recurrence
+
+YEAR = (datetime(2026, 1, 1, tzinfo=UTC), datetime(2027, 1, 1, tzinfo=UTC))
+
+
+def series(start, end, tz, **rule):
+    return {
+        "id": "e",
+        "title": "S",
+        "start_at": start,
+        "end_at": end,
+        "timezone": tz,
+        "recurrence": recurrence.validate(rule),
+        "exceptions": {},
+    }
+
+
+def local(occ, tz):
+    return datetime.fromisoformat(occ["start_at"]).astimezone(ZoneInfo(tz)).strftime("%d %H:%M")
+
+
+def test_weekly_meeting_keeps_its_local_time_when_the_clocks_change():
+    ev = series("2026-03-19T10:00:00+00:00", "2026-03-19T11:00:00+00:00", "Europe/London", freq="weekly", count=4)
+    occ = recurrence.occurrences(ev, *YEAR)
+    assert [local(o, "Europe/London") for o in occ] == ["19 10:00", "26 10:00", "02 10:00", "09 10:00"]
+    assert occ[2]["start_at"] == "2026-04-02T09:00:00+00:00"  # UTC moved by the clock change
+
+
+def test_a_time_missing_on_the_clock_change_day_moves_forward():
+    ev = series("2026-03-07T07:30:00+00:00", "2026-03-07T08:00:00+00:00", "America/New_York", freq="daily", count=3)
+    assert [local(o, "America/New_York") for o in recurrence.occurrences(ev, *YEAR)] == [
+        "07 02:30",
+        "08 03:30",
+        "09 02:30",
+    ]
+
+
+def test_monthly_on_the_31st_skips_short_months_and_until_stops_the_series():
+    ev = series(
+        "2026-01-31T09:00:00+00:00",
+        "2026-01-31T10:00:00+00:00",
+        "UTC",
+        freq="monthly",
+        until="2026-08-01T00:00:00+00:00",
+    )
+    assert [o["start_at"][:10] for o in recurrence.occurrences(ev, *YEAR)] == [
+        "2026-01-31",
+        "2026-03-31",
+        "2026-05-31",
+        "2026-07-31",
+    ]
+
+
+def test_exceptions_cancel_or_move_one_occurrence_only():
+    ev = series("2026-03-19T10:00:00+00:00", "2026-03-19T11:00:00+00:00", "Europe/London", freq="weekly", count=4)
+    ev["exceptions"] = {
+        "2026-03-26T10:00:00+00:00": None,
+        "2026-04-02T09:00:00+00:00": {"start_at": "2026-04-03T14:00:00+00:00", "end_at": "2026-04-03T15:00:00+00:00"},
+    }
+    occ = recurrence.occurrences(ev, *YEAR)
+    assert [(o["start_at"][:13], o["moved"]) for o in occ] == [
+        ("2026-03-19T10", False),
+        ("2026-04-03T14", True),
+        ("2026-04-09T09", False),
+    ]
+    assert recurrence.is_occurrence(ev, datetime(2026, 4, 9, 9, tzinfo=UTC))
+    assert not recurrence.is_occurrence(ev, datetime(2026, 4, 9, 10, tzinfo=UTC))
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        {"freq": "yearly"},
+        {"freq": "daily", "interval": 0},
+        {"freq": "daily", "count": 5000},
+        {"freq": "daily", "until": "2026-01-01T00:00:00"},
+        {"freq": "daily", "every": 2},
+    ],
+)
+def test_bad_repeat_rules_are_refused(rule):
+    with pytest.raises(ValueError):
+        recurrence.validate(rule)
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote tests/test_recurrence.py
+
+--- STEP 4.18: tests/test_services.py - NEW, 143 lines. service rules called directly, with a fake hook runner; the real hook runner
+#>>>>> BEGIN STEP 4.18 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_services.py' @'
+"""Service layer rules, called directly (no HTTP), with a fake hook runner."""
+
+import json
+import sys
+from dataclasses import replace
+
+import pytest
+
+from assistant.hooks import Hooks
+from assistant.observe import OBSERVER
+from assistant.services import Conflict, Forbidden, Invalid, NotFound, Services
+from assistant.settings import Settings
+from assistant.store import Store
+
+
+class FakeHooks:
+    def __init__(self):
+        self.events = []
+
+    def emit(self, event, record):
+        self.events.append((event, record["id"]))
+
+
+@pytest.fixture
+def svc(tmp_path):
+    (tmp_path / "Work").mkdir()
+    settings = Settings(data_dir=tmp_path / "data", workspaces=((tmp_path / "Work").resolve(),), max_request_bytes=100)
+    store = Store.open(settings.data_dir)
+    s = Services(store, lambda: settings, FakeHooks())
+    yield s
+    store.close()
+
+
+def test_changes_need_the_current_version_and_tell_the_hooks(svc):
+    task = svc.create("task", {"title": "Call bank"})
+    svc.update("task", task["id"], 1, {"status": "done"})
+    with pytest.raises(Conflict) as err:
+        svc.update("task", task["id"], 1, {"status": "cancelled"})  # stale copy, same field
+    assert err.value.details["fields"]["status"] == {"yours": "cancelled", "saved": "done"}
+    with pytest.raises(Conflict):
+        svc.delete("task", task["id"], 1)
+    svc.delete("task", task["id"], 2)
+    assert [e for e, _ in svc.hooks.events] == ["task.created", "task.updated", "task.deleted"]
+    with pytest.raises(NotFound):
+        svc.get("task", task["id"])
+
+
+def test_clashes_are_reported_and_a_moved_series_drops_its_old_exceptions(svc):
+    weekly = svc.create(
+        "event",
+        {
+            "title": "Standup",
+            "start_at": "2026-05-04T09:00:00+00:00",
+            "end_at": "2026-05-04T09:30:00+00:00",
+            "recurrence": {"freq": "weekly"},
+        },
+    )
+    other = svc.create(
+        "event", {"title": "Dentist", "start_at": "2026-05-11T09:15:00+00:00", "end_at": "2026-05-11T10:00:00+00:00"}
+    )
+    assert [c["title"] for c in other["clashes"]] == ["Standup"]
+    moved = svc.change_occurrence(weekly["id"], "2026-05-11T09:00:00+00:00", 1, cancel=True)
+    assert moved["exceptions"] == {"2026-05-11T09:00:00+00:00": None}
+    again = svc.update(
+        "event",
+        weekly["id"],
+        moved["version"],
+        {"start_at": "2026-05-04T08:00:00+00:00", "end_at": "2026-05-04T08:30:00+00:00"},
+    )
+    assert again["exceptions"] == {}
+
+
+def test_occurrence_rules(svc):
+    ev = svc.create(
+        "event",
+        {
+            "title": "Gym",
+            "start_at": "2026-05-04T18:00:00+00:00",
+            "end_at": "2026-05-04T19:00:00+00:00",
+            "recurrence": {"freq": "daily", "count": 3},
+        },
+    )
+    with pytest.raises(NotFound):
+        svc.change_occurrence(ev["id"], "2026-05-04T19:00:00+00:00", 1, cancel=True)
+    with pytest.raises(Invalid, match="30 days"):
+        svc.change_occurrence(
+            ev["id"], "2026-05-05T18:00:00+00:00", 1, "2026-07-05T18:00:00+00:00", "2026-07-05T19:00:00+00:00"
+        )
+    with pytest.raises(Invalid, match="366 days"):
+        svc.agenda("2026-01-01T00:00:00+00:00", "2028-01-01T00:00:00+00:00")
+    with pytest.raises(Invalid, match="exceptions"):
+        svc.update("event", ev["id"], 1, {"exceptions": {}})
+    with pytest.raises(Invalid, match="time zone"):
+        svc.create(
+            "event",
+            {
+                "title": "x",
+                "start_at": "2026-05-04T18:00:00+00:00",
+                "end_at": "2026-05-04T19:00:00+00:00",
+                "timezone": "Mars/Base",
+            },
+        )
+
+
+def test_files_stay_inside_the_workspace(svc):
+    svc.write_file("Work", "plan.txt", "line 1\r\nline 2")
+    assert svc.read_file("Work", "plan.txt") == "line 1\r\nline 2"
+    assert [f["name"] for f in svc.list_files("Work")] == ["plan.txt"]
+    for bad in ("../x.txt", "C:\\x.txt"):
+        with pytest.raises(Forbidden):
+            svc.write_file("Work", bad, "x")
+    (svc.settings().workspaces[0] / "img.bin").write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(Invalid, match="UTF-8"):
+        svc.read_file("Work", "img.bin")
+    (svc.settings().workspaces[0] / "big.txt").write_text("x" * 200)
+    with pytest.raises(Invalid, match="larger"):
+        svc.read_file("Work", "big.txt")
+    svc.delete_file("Work", "plan.txt")
+    with pytest.raises(NotFound):
+        svc.read_file("Work", "plan.txt")
+    nobody = replace(svc.settings(), workspaces=())
+    svc.settings = lambda: nobody
+    with pytest.raises(Forbidden, match="no workspace"):
+        svc.list_files("Work")
+
+
+def test_the_real_hook_runner_passes_the_change_and_records_failures(tmp_path):
+    out = tmp_path / "hook.json"
+    script = tmp_path / "hook.py"
+    script.write_text(
+        "import os, sys\nopen(sys.argv[1], 'w').write(os.environ['ASSISTANT_EVENT'] + sys.stdin.read())\n"
+    )
+    OBSERVER.configure(tmp_path)
+    with OBSERVER.run("test"):
+        Hooks(lambda: "").emit("task.created", {"id": "1"})  # no command: nothing runs
+        Hooks(lambda: f'"{sys.executable}" "{script}" "{out}"').emit("task.created", {"id": "t1"}).join(60)
+        Hooks(lambda: "").run(f'"{sys.executable}" -c "import sys; sys.exit(3)"', "task.updated", "{}")
+    text = out.read_text()
+    assert text.startswith("task.created") and json.loads(text[len("task.created") :])["record"]["id"] == "t1"
+    events = [
+        json.loads(line) for line in next((tmp_path / "observability").rglob("events.jsonl")).read_text().splitlines()
+    ]
+    assert [(e["hook_event"], e["status"]) for e in events] == [("task.created", "ok"), ("task.updated", "error")]
+'@
+#<<<<< END STEP 4.18 <<<<< copy up to the line above
+You should see:    wrote tests/test_services.py
+
+--- STEP 4.19: tests/test_workspace.py - NEW, 70 lines. escape attempts: .., absolute paths, links, device names, streams
+#>>>>> BEGIN STEP 4.19 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_workspace.py' @'
+"""The access boundary: nothing outside the user's workspace folders can be reached."""
+
+import os
+
+import pytest
+
+from assistant.settings import SettingsError, load
+from assistant.workspace import OutsideWorkspace, resolve
+
+
+@pytest.fixture
+def roots(tmp_path):
+    work = tmp_path / "Work"
+    (work / "notes").mkdir(parents=True)
+    (tmp_path / "secret.txt").write_text("private")
+    return (work.resolve(),)
+
+
+def test_paths_inside_the_workspace_are_allowed(roots):
+    assert resolve(roots, "work", "notes/a.txt") == roots[0] / "notes" / "a.txt"
+    assert resolve(roots, "Work", "notes\\..\\b.txt") == roots[0] / "b.txt"  # Windows separators, stays inside
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../secret.txt",
+        "notes/../../secret.txt",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+        "c:/x",
+        "notes/a.txt:hidden",
+        "CON",
+        "notes/nul.txt",
+        "a\x00b",
+    ],
+)
+def test_escapes_and_odd_names_are_refused(roots, path):
+    with pytest.raises(OutsideWorkspace):
+        resolve(roots, "Work", path)
+
+
+def test_unknown_workspace_and_no_workspace_at_all_are_refused(roots):
+    with pytest.raises(OutsideWorkspace, match="unknown workspace"):
+        resolve(roots, "Home", "a.txt")
+    with pytest.raises(OutsideWorkspace, match="no workspace folders are set"):
+        resolve((), "Work", "a.txt")
+
+
+def test_a_link_pointing_outside_is_refused(roots, tmp_path):
+    try:
+        os.symlink(tmp_path / "secret.txt", roots[0] / "link.txt")
+    except OSError:
+        pytest.skip("this machine does not allow creating links")
+    with pytest.raises(OutsideWorkspace, match="leads outside"):
+        resolve(roots, "Work", "link.txt")
+
+
+def test_workspaces_setting_is_validated(tmp_path, monkeypatch):
+    (tmp_path / "A").mkdir()
+    (tmp_path / "B").mkdir()
+    monkeypatch.setenv("ASSISTANT_WORKSPACES", f"{tmp_path / 'A'};{tmp_path / 'B'}")
+    assert [w.name for w in load()[0].workspaces] == ["A", "B"]
+    monkeypatch.setenv("ASSISTANT_WORKSPACES", str(tmp_path / "missing"))
+    with pytest.raises(SettingsError, match="existing folder"):
+        load()
+    (tmp_path / "x" / "A").mkdir(parents=True)
+    monkeypatch.setenv("ASSISTANT_WORKSPACES", f"{tmp_path / 'A'};{tmp_path / 'x' / 'A'}")
+    with pytest.raises(SettingsError, match="same name"):
+        load()
+'@
+#<<<<< END STEP 4.19 <<<<< copy up to the line above
+You should see:    wrote tests/test_workspace.py
+
+--- STEP 5: prove the 21 files written by M3 are exactly right (your other files are not compared; Step 6 tests that everything works together)
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    'README.md' = '859c7dcbc3c8cab6eef754845533670c269d40d6adbb05b3b49320e021a953a8'
+    'docs/M3-plan.md' = '740039318e9e35b5377de0941bbfefa20e48ec6a10f824e3393bba1a11a8fe1b'
+    'docs/api-rules.md' = 'f1004a632f59c5d9a855e8215e2d29a762f40d7ff0339f5f3dd4fb01cbf628d9'
+    'docs/gap-log.md' = 'a5478f2955fbcd4c8b43ae5b12c518d898fdd6852f2b5de61256c3ca687f680a'
+    'pyproject.toml' = '2ef3cde9411b4d18f2a472dc449a91a9dbe81088a8a3622cf132de64dfd7a09e'
+    'requirements-dev.txt' = '20be6ec51df71bd18e68f66c0f78248779a3d0f20f1f32e5dcbba27d31b14787'
+    'requirements.txt' = '70b7723e4e4be3fbdb4a77575000a670cad16e90b6135e0b62c76509d51f14f5'
+    'src/assistant/api.py' = '3a4979cd6e193235ed0d2a2e6c4f91f2a21c207a12998d9f44e7a5d913dfab65'
+    'src/assistant/app.py' = '78986daadb7a0cbc90a1675bb38c4f0cb796a84a534177daba43caebfbf15c40'
+    'src/assistant/db.py' = 'a746d9a7b0a2700ab7e7e9d42db50d5bc3e7954b4df353b2039a105dd175a5e3'
+    'src/assistant/hooks.py' = '22d55a2fa9668c63d56f43dd1e5f3be7516b817eac58629796822c1015718537'
+    'src/assistant/recurrence.py' = 'f8c227465557fff7441a08e0c8459f98dd8177ea31e3c11ad57d8445d1b00935'
+    'src/assistant/retention.py' = 'e90e6652a21adc679b8d392e29f6370c4ec5623247e0d48ce431f67850787d1e'
+    'src/assistant/services.py' = 'b285c1a19263af4424f3a41ea84b3156383d1b1b78ebccf6848018fd429ebf09'
+    'src/assistant/settings.py' = 'e842ac956d3489b63cd7ab7eb5bcbc613d309df473e631ea5a8376685374381f'
+    'src/assistant/store.py' = '59505366de7ad129d69629014a79cd6c12e4d6480aacc9e29c7616edee6e698d'
+    'src/assistant/workspace.py' = '249b76dec57e5c791a18fef34310f20e71dae2a2af42e57e90be7fa444e4ad1b'
+    'tests/test_api.py' = 'c4bcd86ed3fe0d03d8666e61efdc3684825c4d11ae9b55f0ff644ce9f427210b'
+    'tests/test_recurrence.py' = '4c6f5923624deb6e5393641a1f9044c3b8b5321f2ce2b70c8253162f45e68d0a'
+    'tests/test_services.py' = '5dd0c8e8356fb5b066d47dcaf65e39e0272f9853e17b9a8a5d6051ab00bf530f'
+    'tests/test_workspace.py' = '2c085abc52c4b125fc33c1e6dba46cdd8957a9963419a1edb20e46aa9166f175'
+}
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 21 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M3 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 95 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M3: service layer and local API - FastAPI v1, token, workspaces, safe retries, repeating events, hooks"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M2 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M3-backup-<date> (Step 2).
+
+END OF FILE

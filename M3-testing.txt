@@ -1,0 +1,446 @@
+==============================================================================
+M3-testing.txt - check every Milestone 3 deliverable (service layer and local API)
+==============================================================================
+Do this AFTER M3 part 1 and part 2 finished with: DONE - M3 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Open the repository in VS Code and open TWO terminals (+ button in the terminal panel).
+    Terminal 1 runs a TEST copy of the service; Terminal 2 runs the checks.
+  - Copy the commands between  >>> PASTE  and  <<< END , paste, press Enter, compare with EXPECT.
+  - Do the checks in order. They use a separate test folder (your user folder\M3-check), test port
+    8099 and a test token, so your real data, .env, settings and service are never touched.
+  - Blocks that start with @' are small Python checks run by the project's own Python
+    (no internet, no proxy). Paste the whole block, from @' to the line ending in  & $py - .
+
+==============================================================================
+SETUP A - Terminal 2: create the test folder (do this first)
+==============================================================================
+>>> PASTE (Terminal 2)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M3-check"
+Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$d\Work" | Out-Null
+Set-Content -Encoding ASCII "$d\secret.txt" 'private - must never be readable through the API'
+Set-Content -Encoding ASCII "$d\call.py" @'
+"""M3 check helper: sends one request to the test service and prints status + answer (no proxy, no internet)."""
+import json
+import os
+import urllib.error
+import urllib.request
+
+BASE = "http://127.0.0.1:" + os.environ["M3PORT"]
+OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(method, path, body=None, headers=None, token=None, raw=None):
+    h = {"Content-Type": "application/json", **(headers or {})}
+    token = os.environ["M3TOKEN"] if token is None else token
+    if token:
+        h["Authorization"] = "Bearer " + token
+    data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
+    try:
+        r = OPEN.open(req, timeout=15)
+        status, text, hdrs = r.status, r.read().decode(), r.headers
+    except urllib.error.HTTPError as e:
+        status, text, hdrs = e.code, e.read().decode(), e.headers
+    body = json.loads(text) if text[:1] in "{[" else text
+    return status, body, hdrs
+
+
+def show(label, status, body, hdrs=None, keep=220):
+    if isinstance(body, dict) and "error" in body:
+        body = body["error"]["code"] + ": " + body["error"]["message"]
+    print(f"{label}: {status} {json.dumps(body) if not isinstance(body, str) else body}"[:keep])
+'@
+Set-Content -Encoding ASCII "$d\on_change.py" @'
+import json, os, sys
+change = json.load(sys.stdin)
+with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'hook-log.txt'), 'a') as f:
+    f.write(os.environ['ASSISTANT_EVENT'] + ' ' + change['record'].get('title', '') + '\n')
+'@
+$env:M3CHECK = $d; $env:M3PORT = "8099"; $env:M3TOKEN = "m3-check-token"
+$env:ASSISTANT_DATA_DIR = "$d\data"
+$cfg = "$d\config.toml"
+Write-Host "Test folder ready: $d" -ForegroundColor Green
+<<< END
+
+EXPECT: Test folder ready: C:\Users\<you>\M3-check
+
+==============================================================================
+SETUP B - Terminal 1: start the TEST service (leave it running until CLEAN UP)
+==============================================================================
+>>> PASTE (Terminal 1)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M3-check"
+$env:ASSISTANT_DATA_DIR = "$d\data"
+$env:ASSISTANT_CONFIG_FILE = "$d\config.toml"
+$env:ASSISTANT_ENV_FILE = "$d\none.env"
+$env:ASSISTANT_API_TOKEN = "m3-check-token"
+$env:ASSISTANT_WORKSPACES = "$d\Work"
+$env:ASSISTANT_HOOK_COMMAND = '"' + (Resolve-Path $py).Path + '" "' + "$d\on_change.py" + '"'
+$env:PORT = "8099"
+& $py src\main.py
+<<< END
+
+EXPECT (Terminal 1): database ready (version 3) ..., then
+        listening on http://127.0.0.1:8099 (docs: /docs, Ctrl+C to stop) ..., then Application startup complete.
+
+==============================================================================
+CHECK 1 - A service layer that holds the rules, however it is called
+==============================================================================
+WHAT IT PROVES: the rules (versions, conflicts, clashes, repeat rules, file boundary, hooks) live in the service
+layer and work when called directly, without HTTP. The API only translates requests.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_services.py tests\test_recurrence.py tests\test_workspace.py
+<<< END
+
+EXPECT:
+  27 passed in <time>
+
+==============================================================================
+CHECK 2 - A local HTTP API with documentation you can try in the browser (offline)
+==============================================================================
+WHAT IT PROVES: the API answers, and the docs page uses only local files (nothing from the internet).
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+s, page, _ = call("GET", "/docs", token="")
+print("docs page:", s, "| internet addresses in it:", page.count("http://") + page.count("https://"))
+s, spec, _ = call("GET", "/openapi.json", token="")
+print("openapi:", s, "| API addresses:", len(spec["paths"]), "| login:", list(spec["components"]["securitySchemes"]))
+s, b, _ = call("GET", "/health", token="")
+print("health:", s, b)
+'@ | & $py -
+<<< END
+
+EXPECT:
+  docs page: 200 | internet addresses in it: 0
+  openapi: 200 | API addresses: 18 | login: ['HTTPBearer']
+  health: 200 {'status': 'ok'}
+
+Then open http://127.0.0.1:8099/docs in your browser, click Authorize, paste  m3-check-token ,
+click Authorize, open  GET /v1/tasks , Try it out, Execute: the response code is 200.
+
+==============================================================================
+CHECK 3 - Consistent, safe error reporting
+==============================================================================
+WHAT IT PROVES: every error has the same shape {error: {code, message, request_id, details}}, the request id
+matches the X-Request-ID header, and nothing internal (no stack trace) is shown.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+for label, args in [("unknown address", ("GET", "/v1/nothing")),
+                    ("malformed JSON", ("POST", "/v1/tasks", None, None, None, b"{broken")),
+                    ("unknown field", ("POST", "/v1/tasks", {"title": "x", "colour": "red"})),
+                    ("wrong method", ("DELETE", "/v1/notes"))]:
+    s, b, h = call(*args)
+    print(f"{label}: {s} keys={sorted(b)} code={b['error']['code']} id_matches={b['error']['request_id'] == h['X-Request-ID']}")
+'@ | & $py -
+<<< END
+
+EXPECT:
+  unknown address: 404 keys=['error'] code=not_found id_matches=True
+  malformed JSON: 422 keys=['error'] code=invalid_input id_matches=True
+  unknown field: 422 keys=['error'] code=invalid_input id_matches=True
+  wrong method: 405 keys=['error'] code=method_not_allowed id_matches=True
+
+==============================================================================
+CHECK 4 - Access protection with the single local token
+==============================================================================
+WHAT IT PROVES: /v1 needs the token from ASSISTANT_API_TOKEN; without it or with a wrong one: 401.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+show("no token", *call("GET", "/v1/tasks", token=""))
+show("wrong token", *call("GET", "/v1/tasks", token="not-the-token"))
+s, b, _ = call("GET", "/v1/tasks")
+print("right token:", s, "| tasks:", len(b))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  no token: 401 unauthorized: missing or wrong API token
+  wrong token: 401 unauthorized: missing or wrong API token
+  right token: 200 | tasks: 0
+
+==============================================================================
+CHECK 5 - The workspace boundary: every file operation stays inside the allowed folders
+==============================================================================
+WHAT IT PROVES: files can be written and read inside the Work folder; a path copied from elsewhere, an absolute
+path, '..' or another folder name is refused with 403 (Aisha's script, and 'holds always').
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+from urllib.parse import quote
+show("write inside", *call("PUT", "/v1/files/Work?path=hello.txt", {"content": "hi from M3"}))
+show("read inside", *call("GET", "/v1/files/Work?path=hello.txt"))
+for p in ["..\\..\\secret.txt", "C:\\Windows\\win.ini", "/etc/passwd", "notes/../../x.txt"]:
+    show("try " + p, *call("GET", "/v1/files/Work?path=" + quote(p)))
+show("other folder", *call("GET", "/v1/files/Downloads?path=x.txt"))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  write inside: 200 {"workspace": "Work", "path": "hello.txt", "bytes": 10}
+  read inside: 200 {"file": "hello.txt", "content": "hi from M3"}
+  try ..\..\secret.txt: 403 outside_workspace: '..\\..\\secret.txt' leads outside the workspace 'Work'
+  try C:\Windows\win.ini: 403 outside_workspace: 'C:\\Windows\\win.ini': give a path inside the workspace, not an absolute path
+  try /etc/passwd: 403 outside_workspace: '/etc/passwd': give a path inside the workspace, not an absolute path
+  try notes/../../x.txt: 403 outside_workspace: 'notes/../../x.txt' leads outside the workspace 'Work'
+  other folder: 403 outside_workspace: unknown workspace 'Downloads'; allowed: Work
+
+==============================================================================
+CHECK 6 - Out-of-date copies are caught, and a retried request is not done twice
+==============================================================================
+WHAT IT PROVES: a request repeated with the same Idempotency-Key (a restarted script) returns the first answer and
+creates nothing new; a change needs If-Match; a week-old browser tab (old version) gets 409.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+s, t, h = call("POST", "/v1/tasks", {"title": "Import old calendar"}, {"Idempotency-Key": "aisha-row-1"})
+print("create:", s, "| version", t["version"], "| ETag", h["ETag"])
+s, again, h = call("POST", "/v1/tasks", {"title": "Import old calendar"}, {"Idempotency-Key": "aisha-row-1"})
+print("same request again:", s, "| same id:", again["id"] == t["id"], "| replayed:", h["Idempotent-Replayed"])
+s, b, _ = call("GET", "/v1/tasks")
+print("tasks with that title:", sum(x["title"] == "Import old calendar" for x in b))
+show("same key, other body", *call("POST", "/v1/tasks", {"title": "Other"}, {"Idempotency-Key": "aisha-row-1"}))
+path = "/v1/tasks/" + t["id"]
+show("change without If-Match", *call("PATCH", path, {"status": "done"}))
+s, b, _ = call("PATCH", path, {"title": "Import calendar (phone)"}, {"If-Match": "1"})
+print("phone sync (had version 1):", s, "| now version", b["version"])
+show("old browser tab (had version 1)", *call("PATCH", path, {"title": "Import calendar (tab)"}, {"If-Match": "1"}))
+show("delete with the old version", *call("DELETE", path, headers={"If-Match": "1"}))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  create: 201 | version 1 | ETag "1"
+  same request again: 201 | same id: True | replayed: true
+  tasks with that title: 1
+  same key, other body: 422 invalid_input: this Idempotency-Key was already used for a different request
+  change without If-Match: 428 version_required: send If-Match: <version> with the version you last read (see the ETag header)
+  phone sync (had version 1): 200 | now version 2
+  old browser tab (had version 1): 409 conflict: task <id>: changed by someone else meanwhile: title - reload it and try again
+  delete with the old version: 409 conflict: task <id>: changed by someone else meanwhile: version - reload it and try again
+
+==============================================================================
+CHECK 7 - Repeating events with exceptions, across time zones and clock changes
+==============================================================================
+WHAT IT PROVES: a weekly London meeting keeps 10:00 local time after the clocks change (29 March 2026); moving ONE
+week changes only that week; a clashing appointment is saved and the clash is reported.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+from datetime import datetime
+from zoneinfo import ZoneInfo
+s, ev, _ = call("POST", "/v1/events", {"title": "Weekly meeting", "start_at": "2026-03-19T10:00:00+00:00",
+    "end_at": "2026-03-19T11:00:00+00:00", "timezone": "Europe/London", "recurrence": {"freq": "weekly", "count": 4}})
+print("series:", s, "| version", ev["version"])
+def week():
+    s, occ, _ = call("GET", "/v1/calendar?start=2026-03-01T00:00:00Z&end=2026-05-01T00:00:00Z")
+    for o in occ:
+        local = datetime.fromisoformat(o["start_at"]).astimezone(ZoneInfo("Europe/London"))
+        print("  ", o["title"], local.strftime("%a %d %b %H:%M London"), "(moved)" if o["moved"] else "")
+week()
+s = call("PUT", "/v1/events/" + ev["id"] + "/occurrences/2026-03-26T10:00:00+00:00",
+         {"start_at": "2026-03-27T15:00:00+00:00", "end_at": "2026-03-27T16:00:00+00:00"}, {"If-Match": "1"})[0]
+print("move 26 Mar only:", s)
+s, d, _ = call("POST", "/v1/events", {"title": "Dentist", "start_at": "2026-04-02T09:30:00+00:00", "end_at": "2026-04-02T10:00:00+00:00"})
+print("dentist:", s, "| clashes with:", [c["title"] for c in d["clashes"]])
+week()
+'@ | & $py -
+<<< END
+
+EXPECT:
+  series: 201 | version 1
+     Weekly meeting Thu 19 Mar 10:00 London 
+     Weekly meeting Thu 26 Mar 10:00 London 
+     Weekly meeting Thu 02 Apr 10:00 London 
+     Weekly meeting Thu 09 Apr 10:00 London 
+  move 26 Mar only: 200
+  dentist: 201 | clashes with: ['Weekly meeting']
+     Weekly meeting Thu 19 Mar 10:00 London 
+     Weekly meeting Fri 27 Mar 15:00 London (moved)
+     Weekly meeting Thu 02 Apr 10:00 London 
+     Dentist Thu 02 Apr 10:30 London 
+     Weekly meeting Thu 09 Apr 10:00 London 
+
+==============================================================================
+CHECK 8 - Limits on request size and rate (with the behaviour defined)
+==============================================================================
+WHAT IT PROVES: a body over max_request_bytes gets 413 before anything is done; after lowering
+rate_limit_per_minute to 3 (while running), extra requests get 429 with Retry-After; /health is never limited.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+show("2 MB body", *call("POST", "/v1/notes", {"title": "big", "body": "x" * 2_000_000}))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg 'rate_limit_per_minute = 3'; Start-Sleep -Seconds 3
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+print("6 quick requests:", [call("GET", "/v1/tasks")[0] for _ in range(6)])
+s, b, h = call("GET", "/v1/tasks")
+print("then:", s, b["error"]["code"], "| Retry-After:", h["Retry-After"], "seconds")
+print("health still:", *call("GET", "/health", token="")[:2])
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Remove-Item $cfg; Start-Sleep -Seconds 3
+<<< END
+
+EXPECT:
+  2 MB body: 413 payload_too_large: request body is larger than 1048576 bytes
+  6 quick requests: [200, 200, 200, 429, 429, 429]
+  then: 429 rate_limited | Retry-After: <seconds> seconds
+  health still: 200 {'status': 'ok'}
+
+Terminal 1 shows: settings applied without restart: rate_limit_per_minute (twice: set, then removed).
+
+==============================================================================
+CHECK 9 - Version numbers for the API, with a plan for phasing out old versions
+==============================================================================
+WHAT IT PROVES: the API lives under /v1 and reports its status; the phase-out plan is in docs\api-rules.md.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+s, b, _ = call("GET", "/v1")
+print("GET /v1:", s, "| version", b["version"], "| status", b["status"], "| sunset", b["sunset"])
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Select-String -Path docs\api-rules.md -Pattern 'Deprecation: true'
+<<< END
+
+EXPECT:
+  GET /v1: 200 | version v1 | status current | sunset None
+  docs\api-rules.md:52:`Deprecation: true` and `Sunset: <date>`, at least 6 months ahead, listed in the README. After the sunset date
+
+==============================================================================
+CHECK 10 - Event hooks tell a local script when tasks or events change
+==============================================================================
+WHAT IT PROVES: hook_command (set in SETUP B) ran the test script on_change.py after each task/event change.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+import time
+call("POST", "/v1/tasks", {"title": "Hooked task"})
+time.sleep(3)
+lines = open(os.path.join(os.environ["M3CHECK"], "hook-log.txt")).read().splitlines()
+print("hook runs so far:", len(lines))
+print("last:", lines[-1])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  hook runs so far: 6
+  last: task.created Hooked task
+
+==============================================================================
+CHECK 11 - Request-level observability (run id, timestamp, duration)
+==============================================================================
+WHAT IT PROVES: every request is recorded through the M1 observability system; the X-Request-ID of a request
+can be found in the run's events.jsonl with its run id, time and duration.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys; sys.path.insert(0, os.environ["M3CHECK"]); from call import call, show
+import glob, json
+s, b, h = call("GET", "/v1/tasks?project_id=none")
+rid = h["X-Request-ID"]
+time_found = None
+for f in glob.glob(os.path.join(os.environ["M3CHECK"], "data", "observability", "runs", "*", "*", "events.jsonl")):
+    for line in open(f, encoding="utf-8"):
+        e = json.loads(line)
+        if e.get("request_id") == rid:
+            print({k: e[k] for k in ("event", "method", "path", "http_status")})
+            print("has run_id:", bool(e["run_id"]), "| has time:", bool(e["time"]), "| duration_ms >= 0:", e["duration_ms"] >= 0)
+'@ | & $py -
+<<< END
+
+EXPECT:
+  {'event': 'http.request', 'method': 'GET', 'path': '/v1/tasks', 'http_status': 200}
+  has run_id: True | has time: True | duration_ms >= 0: True
+
+==============================================================================
+CHECK 12 - API tests that need no network (and nothing older broke)
+==============================================================================
+WHAT IT PROVES: the API tests run in-process (no ports, no internet); all M1, M2 and M3 tests pass together.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_api.py
+& $py -m pytest
+<<< END
+
+EXPECT:
+  12 passed in <time>
+  95 passed in <time>
+
+==============================================================================
+CHECK 13 - The M3 plan
+==============================================================================
+WHAT IT PROVES: the one-page plan exists: risks, assumptions, what the brief did not say, done-when.
+
+>>> PASTE (Terminal 2)
+Get-Content docs\M3-plan.md | Select-String '^## '
+<<< END
+
+EXPECT:
+  ## Risks
+  ## Assumptions
+  ## Not clear from the brief (decided, see gap-log.md)
+  ## Done when
+
+==============================================================================
+CLEAN UP
+==============================================================================
+Terminal 1: press Ctrl+C (the test service stops with: stopped), then:
+>>> PASTE (Terminal 1)
+Remove-Item Env:ASSISTANT_DATA_DIR, Env:ASSISTANT_CONFIG_FILE, Env:ASSISTANT_ENV_FILE, Env:ASSISTANT_API_TOKEN, Env:ASSISTANT_WORKSPACES, Env:ASSISTANT_HOOK_COMMAND, Env:PORT
+<<< END
+
+>>> PASTE (Terminal 2)
+Remove-Item Env:M3CHECK, Env:M3PORT, Env:M3TOKEN, Env:ASSISTANT_DATA_DIR
+Remove-Item -Recurse -Force "$HOME\M3-check"
+git status
+<<< END
+
+EXPECT: git status lists only project files (the test folder was outside the repository).
+
+==============================================================================
+QUICK SUMMARY - which check proves which M3 deliverable (PDF pages 6-7)
+==============================================================================
+  Service layer holding the rules (calendar, tasks, notes, files) .... CHECK 1
+  Local HTTP API with docs you can try in the browser ................ CHECK 2
+  Consistent, safe error reporting ................................... CHECK 3
+  Access protection with the single local token ...................... CHECK 4
+  User-defined access boundary (workspaces) for every file operation . CHECK 5
+  Out-of-date copies caught, retried requests not done twice ......... CHECK 6
+  Repeating events with exceptions across time zones and clocks ...... CHECK 7
+  Limits on request rate and size, with defined behaviour ............ CHECK 8
+  API version numbers and a phase-out plan ........................... CHECK 9
+  Event hooks for local scripts ...................................... CHECK 10
+  Request-level observability (run id, time, duration) ............... CHECK 11
+  API tests that need no network ..................................... CHECK 12
+  One-page plan ("Before you code") .................................. CHECK 13
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE
