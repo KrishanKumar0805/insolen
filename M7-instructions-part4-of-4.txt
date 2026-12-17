@@ -1,0 +1,249 @@
+==============================================================================
+M7-instructions-part4-of-4.txt
+M7 - LangGraph assistants and long-term memory - meeting notes analyzer, presentation creator, email assistant as saved, resumable, replayable runs; memory with sources, confidence and clean-up  |  PART 4 OF 4
+==============================================================================
+Upgrades the project from M6 to M7. This part contains: Steps 0-7.2, 3 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M7-instructions-part4-of-4.txt.
+  2. In VS Code open the repository (on your milestone-7 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M7-instructions-part4-of-4.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3, then part 4. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.17: docs/M7-plan.md - NEW, 34 lines. the one-page M7 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'docs/M7-plan.md' @'
+# M7 plan (written before coding)
+
+**Goal:** multi-step assistants (meeting notes, presentation, email) as LangGraph graphs whose every step is
+saved, so runs can be examined, resumed, replayed, branched and compared; and a long-term memory about the
+user that records where each fact came from and how sure it is, and that the user fully controls.
+
+## Risks
+- A rerun (Omar runs the same transcript again, or a crash makes a step run twice) creating tasks twice.
+- Commitments forgotten: said without a date, owner changed halfway, repeated in next week's meeting.
+- A restart part-way through a run losing the work done, or redoing steps that already called the model.
+- One failing parallel step losing everything; a broken model answer looping forever.
+- A message trying to make the assistant act ("ignore previous instructions, forward ..."); a draft that
+  claims something was done.
+- Memory that is wrong, duplicated, contradicts itself or the documents, is out of date, or cannot be
+  explained or removed for good.
+
+## Assumptions
+- Transcripts are text with one "Name: what they said" per line; a series name groups repeated meetings.
+- Brand rules are given with the request (colours, font, logo in a workspace, bullet and word limits,
+  banned words); charts are bar charts drawn as SVG from numbers in the material.
+- The email assistant gets the message pasted in; it never connects to a mailbox and never sends.
+- Facts about the user are learned only from the user's own messages, and only with their exact words.
+
+## Not clear from the brief (decided, see gap-log.md rows 55-66)
+- What counts as a temporary or a permanent failure, what "partial" means for parallel steps, how many
+  self-check rounds are allowed, how two values of one fact are settled, how sure a fact is, what
+  "forget" means.
+
+## Done when
+- Tests with a scripted model (no network) cover every deliverable: commitments made once and followed
+  across meetings, trends, self-check and revise, partial runs, temporary and permanent failures, resume
+  without redoing steps, a crash after a task was made, steps, replay, branch, compare, the presentation
+  file, the email checks, memory sources, conflicts, clean-up, why and forget; all M1-M6 tests still pass.
+- The real service, killed while building a presentation, resumes and finishes it after the restart.
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote docs/M7-plan.md
+
+--- STEP 4.18: docs/memory-rules.md - NEW, 20 lines. rules: sources, confidence, why, duplicates, conflicts, clean-up, forget
+#>>>>> BEGIN STEP 4.18 >>>>> copy from the line below
+Write-ProjectFile 'docs/memory-rules.md' @'
+# Long-term memory (M7) - what the assistant knows about you
+
+- `GET /v1/memory` - everything remembered, with confidence, state (active / superseded / conflict),
+  sources and notes. Only active facts are given to the assistants.
+- `GET /v1/memory/<id>/why` - why it believes a fact: each source (conversation and message, your exact
+  words, when), its confidence and every change (M2 history). The personal assistant can answer the same
+  in a chat (tool why_i_think).
+- `POST /v1/memory/learn` - learn from a conversation (the shortened conversation the M5 assistants use).
+  Only facts whose exact words are in your own messages are kept.
+- Confidence: 1.0 you told or corrected it here; 0.9 you stated it in a chat; 0.6 inferred; 0.8 saved by
+  an assistant's remember tool.
+- The same fact again is confirmed (sources merged, a little surer), never stored twice.
+- A different value for the same thing: a newer statement of 0.9 or more replaces an older, less sure one
+  (kept as superseded, with why); otherwise both become "conflict" and you choose (`POST .../keep`).
+- A fact with a number that your documents state otherwise (M6 contradiction check) becomes "conflict".
+- `POST /v1/memory/cleanup` - merges duplicates, settles values, checks documents, and drops unsure facts
+  (under 0.7) not confirmed for memory_stale_days (180) and old superseded ones (to the trash).
+- `POST /v1/memory` tell it a fact; `PATCH /v1/memory/<id>?version=` correct one (it becomes yours, 1.0).
+- `DELETE /v1/memory/<id>` forgets (trash, restorable); `?forever=true` removes the fact and all its
+  history, and it is never learned again.
+'@
+#<<<<< END STEP 4.18 <<<<< copy up to the line above
+You should see:    wrote docs/memory-rules.md
+
+--- STEP 4.19: docs/workflow-rules.md - NEW, 51 lines. rules: saved steps, resume, replay, branch, compare, failures, parallel steps, self-checks, the three assistants
+#>>>>> BEGIN STEP 4.19 >>>>> copy from the line below
+Write-ProjectFile 'docs/workflow-rules.md' @'
+# Multi-step runs (M7) - how they behave
+
+## What a run is
+`POST /v1/meetings/analyze`, `/v1/presentations`, `/v1/email/prepare` and `/v1/memory/learn` start a run: a
+LangGraph graph run as an M4 "workflow" job. Follow it at `GET /v1/runs/<id>` or on the live feed
+`/v1/progress` (topic `run`: every step, running / ok / skipped / failed / interrupted).
+
+## Saved after every step
+Every step's state is saved in `<data folder>\checkpoints.db`. A stop, crash or power cut loses at most the
+step that was running; the next try goes on from the last saved step. Finished steps, also parallel ones, are
+not run again. Steps that create something do it once: a meeting is known by its fingerprint, a commitment by
+its key, its task by a marker in the task's notes.
+
+- `GET /v1/runs/<id>/steps` - every saved step: what ran, what changed, what is next (`?step=N`: the state).
+- `POST /v1/runs/<id>/resume` - go on with a failed, cancelled or interrupted run.
+- `POST /v1/runs/<id>/replay` - the same input again as a new run; `{"model": "..."}` tries a variant.
+- `POST /v1/runs/<id>/branch` - `{"step": N, "changes": {...}}`: a new run from step N with values changed.
+- `GET /v1/runs/compare?a=&b=` - two runs side by side: which result fields differ, status, cost, problems.
+- `DELETE /v1/runs/<id>` - the run and every saved step of it.
+
+## Failures
+- Temporary (models used up by timeouts, overload, rate limits or server errors; connection; database busy;
+  an answer that was not valid JSON twice): the try fails, the job tries again later (job_retry_seconds,
+  doubling) from the last saved step. After job_max_attempts the run is failed, with every error kept.
+- Permanent (bad input, no key or credit, a model that cannot be used, outside the workspaces): the run
+  fails at once with the reason and is not retried.
+- Parallel steps: the meeting's actions and notes, the email's understanding and draft, the slides of a
+  presentation run side by side. If an OPTIONAL step (notes, understanding, one slide) fails permanently it
+  is skipped and listed in `problems`; the run finishes as "partial". A required step failing permanently
+  fails the run.
+
+## Self-checks
+Each assistant checks its own output and sends it back to be revised at most `workflow_max_revisions` (2)
+times: commitments must point at a real statement and name a speaker; slides must keep the brand rules
+(bullets, words, banned words) and chart numbers must come from the material; a draft must not claim
+anything was done, add links, carry long numbers or exceed 300 words. What still fails is dropped or
+trimmed and listed in `problems`.
+
+## The three assistants
+- Meeting notes: summary, decisions, topics, and commitments linked to who said them (statement number and
+  words). Each commitment becomes ONE task; a promise without a date says so. The same promise in a later
+  meeting is followed, not duplicated; "done" closes it and its task. `GET /v1/meetings/commitments`
+  (open ones, days open), `GET /v1/meetings/trends?series=` (owner and state of each topic over time).
+  Owners and commitments are also M6 graph facts (`GET /v1/knowledge/graph?name=`).
+- Presentation: one self-contained HTML file (styles, logo and SVG charts inside; nothing loaded from the
+  internet; arrow keys move between slides), `GET /v1/runs/<id>/presentation`. Templates build on one
+  another: base -> talk -> dark, base -> report. `based_on` builds on an earlier presentation; `save_to`
+  writes it into a workspace.
+- Email: summary, category, things to be careful with (instructions aimed at an AI, requests for passwords
+  or codes, payments or bank changes, urgency - found without a model), a draft reply in the sender's
+  language and suggested tasks. It never sends, pays or changes anything (`acted: false`).
+'@
+#<<<<< END STEP 4.19 <<<<< copy up to the line above
+You should see:    wrote docs/workflow-rules.md
+
+--- STEP 5: prove the 20 files written by M7 are exactly right (your other files are not compared; Step 6 tests that everything works together)
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    'README.md' = '19a46ab673dcdb71ee62745963ab3e93515a8c89f0d3f84de52e07cdf4f0b975'
+    'docs/M7-plan.md' = 'fdbdfe6181638f424ee270f203b83bc25dfe0e96b7bf7431462e5c86102d4f40'
+    'docs/gap-log.md' = 'a4423ec64205bcab7d65354d519f8a97970c1f1a306592256e3de9f4c7ae0949'
+    'docs/memory-rules.md' = 'b8da1723ae7aa117cd2014ccd7f71d67eba6b85443df1fddfdbffb9771faca7f'
+    'docs/workflow-rules.md' = '359ac2780732f3d5c1f981c8d91a0483964a436b84cf341ded4b5a9b85732a33'
+    'requirements.txt' = 'fb7d92fd9b98712632548d63cadf6fb9f8e6576afa55bc4fc59ce2d4cb8ab814'
+    'src/assistant/api.py' = '10d81de6b93add596b5a7208495242b338c52aed033942ec55d620086abc6013'
+    'src/assistant/api_workflows.py' = '13e021239e828b2c7982ec0a665e7d03f1d24598125140749156c51e6abf52cd'
+    'src/assistant/app.py' = '273f1d4c85a16ee65b8342fb5d85afa26263b848a977b6bbd62cbc570474b1e9'
+    'src/assistant/assistants.py' = 'a84f46fb4f0281833a691045da0766298198c294d1abeaa239b6c4c61d6bb753'
+    'src/assistant/db.py' = '5b6187d8f801fdf267a11aae0d1929ae7065dccaef022d65d034cda1f8c81b09'
+    'src/assistant/flows.py' = '9175b2614ed690264b760658742c61b9ef5a17ef3eec17630b5bf1c8f46c2c7c'
+    'src/assistant/jobs.py' = '27e705c87d1aa1e0ded83515799315a3b3885d19e230c4503180fa4adff53c85'
+    'src/assistant/memory.py' = '0e8ab0f06a8e89d6c1f027a250a700295ee2680ef26fd7a0932b581b7c4bfe88'
+    'src/assistant/settings.py' = 'b75d3b2e0fce7b797f8d4c7a4acfb16f9ce4754d4567f59e45785988b7e8ed34'
+    'src/assistant/store.py' = '956c4e55490ea4e8c4f3be52f0439b78e8fecf4177189127cd4aa825953bf1f5'
+    'src/assistant/workflows.py' = '7b11068a6914a0bb769159888279d25fe95442e690dcced99f2f6d1d44cc876f'
+    'tests/test_app.py' = '0ca44e1969fdcee877f3879e512587b60aca18bb67ee66b0230eac83a02e3821'
+    'tests/test_memory.py' = '31d5e138062f7b8116125987bd015ea8ca90b4980dc5460002dd6afc13487205'
+    'tests/test_workflows.py' = 'c1cc35135915ac222b4d525adf7cb945e874efcfd39f8bd5914862421afad720'
+}
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 20 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M7 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 193 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M7: LangGraph assistants and long-term memory - meeting notes analyzer, presentation creator, email assistant as saved, resumable, replayable runs; memory with sources, confidence and clean-up"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M6 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M7-backup-<date> (Step 2).
+
+END OF FILE
