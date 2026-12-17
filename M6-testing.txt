@@ -1,0 +1,729 @@
+==============================================================================
+M6-testing.txt - check every Milestone 6 deliverable (knowledge and RAG)
+==============================================================================
+Do this AFTER M6 parts 1 to 4 finished with: DONE - M6 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Open the repository in VS Code and open TWO terminals (+ button in the terminal panel).
+    Terminal 1 runs a TEST copy of the service; Terminal 2 runs the checks.
+  - Copy the commands between  >>> PASTE  and  <<< END , paste, press Enter, compare with EXPECT.
+  - Do the checks in order (some use what an earlier check made). Everything happens in a separate
+    test folder (your user folder\M6-check: Research, Family and Accountant), on test port 8095
+    with a test token. Your .env is only READ, for the Claude and Mistral keys; nothing is written
+    to it. Your real data, settings and service (port 8080) are not touched.
+  - These checks call the REAL Mistral (embeddings) and Claude APIs with your keys: about 200 tiny
+    embedding calls and about 25 Claude Haiku calls, together well under 2 US cents.
+  - Blocks that start with @' are small Python checks run by the project's own Python
+    (no proxy). Paste the whole block, from @' to the line ending in  & $py - .
+  - Claude's wording differs every time, so the checks print True/False and names; ids, times and
+    amounts differ on your machine.
+
+==============================================================================
+SETUP A - Terminal 2: create the test folders (do this first)
+==============================================================================
+>>> PASTE (Terminal 2)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M6-check"
+Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force $d | Out-Null
+Set-Content -Encoding ASCII "$d\call.py" @'
+"""M6 check helper: talks to the TEST service only (no proxy); builds Hannah's folder. Never prints a key."""
+import glob
+import io
+import json
+import os
+import time
+import urllib.error
+import urllib.request
+import zipfile
+
+BASE = "http://127.0.0.1:" + os.environ["M6PORT"]
+TOKEN = os.environ["M6TOKEN"]
+FOLDER = os.environ["M6CHECK"]
+OPEN = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def call(method, path, body=None):
+    h = {"Content-Type": "application/json", "Authorization": "Bearer " + TOKEN}
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method, headers=h)
+    try:
+        r = OPEN.open(req, timeout=600)
+        status, text = r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        status, text = e.code, e.read().decode()
+    return status, (json.loads(text) if text[:1] in "{[" else text)
+
+
+def chat(message, assistant="documents", **extra):
+    return call("POST", "/v1/chat", {"assistant": assistant, "message": message, **extra})
+
+
+def job(path, body=None):
+    s, r = call("POST", path, body if body is not None else {})
+    return r["job_id"] if s == 202 else r
+
+
+def wait(job_id, seconds=900):
+    end = time.time() + seconds
+    while True:
+        j = call("GET", "/v1/jobs/" + job_id)[1]
+        if j["status"] in ("done", "dead", "cancelled") or time.time() > end:
+            return j
+        time.sleep(0.5)
+
+
+def search(query, **extra):
+    return call("POST", "/v1/knowledge/search", {"query": query, **extra})[1]
+
+
+def save(name, value):
+    with open(os.path.join(FOLDER, name + ".txt"), "w") as f:
+        f.write(value)
+
+
+def load(name):
+    with open(os.path.join(FOLDER, name + ".txt")) as f:
+        return f.read()
+
+
+def records():
+    found = []
+    for f in glob.glob(os.path.join(FOLDER, "data", "observability", "runs", "*", "*", "events.jsonl")):
+        with open(f, encoding="utf-8") as fh:
+            found += [json.loads(line) for line in fh]
+    return found
+
+
+def your_keys():
+    """The Claude and Mistral keys from your project .env - only to check they are nowhere; never printed."""
+    keys = []
+    with open(os.environ["M6ENV"], encoding="utf-8-sig") as f:
+        for line in f:
+            name, _, value = line.strip().partition("=")
+            if name.endswith("API_KEY") and value.strip().strip("'\""):
+                keys.append(value.strip().strip("'\""))
+    return keys
+
+
+def pdf(text):
+    stream = "BT /F1 12 Tf 72 712 Td (" + text + ") Tj ET" if text else ""
+    objs = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+            "<< /Length " + str(len(stream)) + " >>\nstream\n" + stream + "\nendstream",
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += (str(i) + " 0 obj\n" + body + "\nendobj\n").encode()
+    start = len(out)
+    out += ("xref\n0 " + str(len(objs) + 1) + "\n0000000000 65535 f \n").encode()
+    out += b"".join(("%010d 00000 n \n" % o).encode() for o in offsets)
+    return out + ("trailer\n<< /Size " + str(len(objs) + 1) + " /Root 1 0 R >>\nstartxref\n" + str(start) + "\n%%EOF\n").encode()
+
+
+def docx(paragraphs):
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    body = "".join("<w:p><w:r><w:t>" + p + "</w:t></w:r></w:p>" for p in paragraphs)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", "<w:document " + ns + "><w:body>" + body + "</w:body></w:document>")
+    return buf.getvalue()
+
+
+def xlsx(rows):
+    from openpyxl import Workbook
+    wb = Workbook()
+    for r in rows:
+        wb.active.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def make_folders():
+    """Hannah's research folder (many formats, versions, a copy, a scan), a Family workspace, the Accountant folder."""
+    r, fam, acc = (os.path.join(FOLDER, n) for n in ("Research", "Family", "Accountant"))
+    for d in (os.path.join(r, "drafts"), fam, acc):
+        os.makedirs(d, exist_ok=True)
+    texts = {
+        "charter-v1.md": "# Project Alpha charter\nBudget: 50,000 USD\nLead: Hannah Weber\nStart date: 2025-01-10\n",
+        "charter-v2 final.md": "# Project Alpha charter\nBudget: 65,000 USD\nLead: Hannah Weber with Ravi Mehta\nStart date: 2025-02-01\n",
+        "leave-policy-2025.txt": "Leave policy.\nAnnual leave: 20 days per year.\nSick leave: 10 days.",
+        "leave-policy-2026.txt": "Leave policy.\nAnnual leave: 24 days per year.\nSick leave: 10 days.",
+        "leave-policy-2026-copy.txt": "Leave policy.\nAnnual leave: 24 days per year.\nSick leave: 10 days.",
+        os.path.join("drafts", "notes.json"): '{"topic": "soil samples", "site": "Pune field station", "samples": 42}',
+        os.path.join("drafts", "page.html"): "<html><body><h1>Field trip</h1><p>We visited the Pune field station in March 2025.</p></body></html>",
+        "sales.csv": "Region,Amount,Date\nNorth,1200,2025-01-05\n,,\nSouth,800,2025-01-06\nNorth,\"1,000\",2025-02-01\nWest,n/a,2025-02-03\n",
+    }
+    for name, text in texts.items():
+        with open(os.path.join(r, name), "w", encoding="utf-8") as f:
+            f.write(text)
+    files = {"grant.pdf": pdf("Grant deadline: 2025-03-15 for the soil project"), "chapter-scan.pdf": pdf(None),
+             "methods.docx": docx(["Methods", "Ravi Mehta ran the soil tests in April 2025."]),
+             "budget.xlsx": xlsx([["Item", "Cost", "Date"], ["Microscope", 1500, "Jan"], [None, None, None], ["Travel", 400, "Feb"]]),
+             "photo.png": b"\x89PNG\r\n\x1a\n" + bytes(40)}
+    for name, data in files.items():
+        with open(os.path.join(r, name), "wb") as f:
+            f.write(data)
+    with open(os.path.join(fam, "holiday.txt"), "w") as f:
+        f.write("Family holiday budget: 3000 USD. Trip to Goa in May.")
+    with open(os.path.join(acc, "tax-2025.txt"), "w") as f:
+        f.write("Tax refund due: 9000 rupees. Accountant: Mr Rao.")
+'@
+$cfg = "$d\config.toml"
+Set-Content -Encoding ASCII $cfg @("workspaces = ['$d\Research', '$d\Family']", "rag_exclude = ['private/*']", "llm_retries = 1", "llm_retry_wait_seconds = 1")
+$env:M6CHECK = $d; $env:M6PORT = "8095"; $env:M6TOKEN = "m6-check-token"; $env:M6ENV = "$PWD\.env"
+@'
+import os, sys; sys.path.insert(0, os.environ["M6CHECK"]); from call import make_folders; make_folders(); print("folders made")
+'@ | & $py -
+if (Test-Path .env) { Write-Host "Test folder ready: $d" -ForegroundColor Green } else { Write-Host "No .env in this folder: open the repository root" -ForegroundColor Red }
+<<< END
+
+EXPECT: folders made
+        Test folder ready: C:\Users\<you>\M6-check
+
+==============================================================================
+SETUP B - Terminal 1: start the TEST service (leave it running until CLEAN UP)
+==============================================================================
+>>> PASTE (Terminal 1)
+$py = ".\.venv\Scripts\python.exe"
+$d = "$HOME\M6-check"
+$env:ASSISTANT_DATA_DIR = "$d\data"
+$env:ASSISTANT_CONFIG_FILE = "$d\config.toml"
+$env:ASSISTANT_ENV_FILE = "$PWD\.env"
+$env:ASSISTANT_API_TOKEN = "m6-check-token"
+$env:ASSISTANT_PORT = "8095"; $env:PORT = "8095"
+& $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): database ready (version 6) ..., background jobs: up to 2 at once ..., then
+        listening on http://127.0.0.1:8095 (docs: /docs, Ctrl+C to stop) ..., then Application startup complete.
+
+==============================================================================
+CHECK 1 - The Mistral key is read from .env; meaning-based search is ready
+==============================================================================
+WHAT IT PROVES: the embedding model is in the catalog as an embedding model (it can never become the chat model), the
+Mistral provider has your key (shown only as 'set'), and the index starts empty.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+prov = {p["name"]: p for p in call("GET", "/v1/llm/providers")[1]}
+print("mistral ready:", prov["mistral"]["available"], "| key:", prov["mistral"]["key"])
+m = [x for x in call("GET", "/v1/llm/models")[1] if x["id"] == "mistral-embed"][0]
+print("mistral-embed:", m["kind"], "model, $" + str(m["input_price"]), "per million tokens")
+s, r = call("PUT", "/v1/llm/default", {"model": "mistral-embed"})
+print("as the chat model:", s, r["error"]["code"])
+st = call("GET", "/v1/knowledge/status")[1]
+print("index now:", st["passages"], "passages | ok:", st["ok"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  mistral ready: True | key: set
+  mistral-embed: embedding model, $0.1 per million tokens
+  as the chat model: 422 model_unavailable
+  index now: 0 passages | ok: True
+
+If 'mistral ready' is False: put MISTRAL_API_KEY=<your key> in .env and paste SETUP B again (Ctrl+C
+first). Without it everything still works with keyword search only (Check 3 then says 'keyword only').
+
+==============================================================================
+CHECK 2 - Index a folder you choose, many kinds of documents, as a job
+==============================================================================
+WHAT IT PROVES: the Research workspace is indexed by a background job (followed to the end); PDF, Word, Excel, HTML,
+JSON, CSV, Markdown and text are read; the scan and the photo are listed as having no text; the copy
+counts once; the accountant's folder (not a workspace) is refused.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+j = wait(job("/v1/knowledge/index", {"workspace": "Research"}))
+r = j["result"]
+print("job:", j["kind"], j["status"], "| files:", r["files"], "| new:", r["new"], "| duplicate:", r["duplicate"], "| no text:", r["no_text"])
+for d in call("GET", "/v1/knowledge/documents?workspace=Research")[1]:
+    print(f"  {d['path']:28} {d['status']:9} {d['detail'][:60]}")
+print("Accountant folder:", call("POST", "/v1/knowledge/index", {"workspace": "Accountant"})[0])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  job: knowledge done | files: 13 | new: 10 | duplicate: 1 | no text: 2
+    budget.xlsx                  indexed   
+    chapter-scan.pdf             no_text   no text layer (a scan?): text inside images is not read (no 
+    charter-v1.md                indexed   
+    charter-v2 final.md          indexed   
+    drafts/notes.json            indexed   
+    drafts/page.html             indexed   
+    grant.pdf                    indexed   
+    leave-policy-2025.txt        indexed   
+    leave-policy-2026-copy.txt   duplicate same content as leave-policy-2026.txt
+    leave-policy-2026.txt        indexed   
+    methods.docx                 indexed   
+    photo.png                    no_text   a picture: text inside images is not read (no OCR)
+    sales.csv                    indexed   
+  Accountant folder: 403
+
+==============================================================================
+CHECK 3 - Keyword + meaning search, re-ranked, with an explanation (and the index state)
+==============================================================================
+WHAT IT PROVES: a question is answered with passages found both ways; the newest version of the charter comes first;
+each passage says why it ranked there; the index state shows every passage has a vector.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+r = search("What is the budget of project Alpha?")
+print("mode:", r["mode"])
+for p in r["passages"][:2]:
+    print("  " + p["cite"], "|", p["why"].split("; ")[0], "|", "meaning rank" in p["why"], "|", p["why"].split("; ")[-1])
+print("how:", r["ranking"][:72], "...")
+st = call("GET", "/v1/knowledge/status")[1]
+print("index state ok:", st["ok"], "| every passage has a vector:", st["passages"] == st["vectors"], "| model:", st["embedding_model"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  mode: keyword + meaning
+    charter-v2 final.md #1 | keyword rank 2 | True | newest of 2 versions of 'charter'
+    charter-v1.md #1 | keyword rank 1 | True | older of 2 versions of 'charter'
+  how: keyword (bm25) and meaning (cosine) ranks fused (1/(60+rank) each), then ...
+  index state ok: True | every passage has a vector: True | model: mistral-embed
+
+==============================================================================
+CHECK 4 - Only material you allowed appears: workspaces, per assistant, excluded folders
+==============================================================================
+WHAT IT PROVES: with Family indexed too, a search limited to Research never shows Family; an assistant limited to
+Research never sees it; a 'private' folder inside Research (rag_exclude) is never read.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+wait(job("/v1/knowledge/index", {"workspace": "Family"}))
+print("both workspaces:", sorted({p["workspace"] for p in search("budget")["passages"]}))
+print("only Research:", sorted({p["workspace"] for p in search("budget", workspaces=["Research"])["passages"]}))
+os.makedirs(os.path.join(FOLDER, "Research", "private"), exist_ok=True)
+open(os.path.join(FOLDER, "Research", "private", "diary.txt"), "w").write("Private diary: nobody may read this.")
+wait(job("/v1/knowledge/index", {"workspace": "Research"}))
+print("private folder indexed:", any(d["path"].startswith("private") for d in call("GET", "/v1/knowledge/documents")[1]), "| found by search:", bool(search("private diary")["passages"]))
+print("assistant limited to:", call("PUT", "/v1/assistants/documents", {"workspaces": ["Research"]})[1]["workspaces"])
+s, r = chat("What is the family holiday budget?")
+print("its sources:", sorted({x["workspace"] for x in r["sources"]}) or "none", "| mentions Goa or 3000:", "goa" in r["reply"].lower() or "3000" in r["reply"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  both workspaces: ['Family', 'Research']
+  only Research: ['Research']
+  private folder indexed: False | found by search: False
+  assistant limited to: ['Research']
+  its sources: none | mentions Goa or 3000: False
+
+==============================================================================
+CHECK 5 - Only what changed is processed
+==============================================================================
+WHAT IT PROVES: an unchanged folder costs nothing; then one edit, one rename and one deletion are exactly what is done.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+r = wait(job("/v1/knowledge/index", {"workspace": "Research"}))["result"]
+print("again, nothing changed:", r["unchanged"] == r["files"], "| new:", r["new"])
+R = os.path.join(FOLDER, "Research")
+open(os.path.join(R, "leave-policy-2025.txt"), "w").write("Leave policy.\nAnnual leave: 21 days per year.")
+os.rename(os.path.join(R, "grant.pdf"), os.path.join(R, "drafts", "grant-2025.pdf"))
+os.remove(os.path.join(R, "drafts", "notes.json"))
+r = wait(job("/v1/knowledge/index", {"workspace": "Research"}))["result"]
+print("edited:", r["changed"], "| renamed:", r["moved"], "| deleted:", r["removed"], "| new:", r["new"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  again, nothing changed: True | new: 0
+  edited: 1 | renamed: 1 | deleted: 1 | new: 0
+
+==============================================================================
+CHECK 6 - The laptop dies part-way through indexing
+==============================================================================
+WHAT IT PROVES: 150 new files are being indexed when the service is killed (like a power cut); after the restart the
+same job is picked up and finishes; nothing is indexed twice and every passage has its vector.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+for i in range(150):
+    open(os.path.join(FOLDER, "Research", "drafts", f"field-note-{i:03d}.txt"), "w").write(f"Field note {i}: sample {i} weighed {i * 3} grams.")
+save("crash_job", job("/v1/knowledge/index", {"workspace": "Research"}))
+time.sleep(2)
+print("indexing started:", call("GET", "/v1/jobs/" + load("crash_job"))[1]["status"] in ("queued", "running", "done"))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Get-NetTCPConnection -LocalPort 8095 -State Listen | Select-Object -ExpandProperty OwningProcess -Unique | ForEach-Object { Stop-Process -Id $_ -Force }
+Write-Host 'test service killed (like a power cut)'
+<<< END
+
+>>> PASTE (Terminal 1)
+& $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): ... listening on http://127.0.0.1:8095 ... Application startup complete.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+j = wait(load("crash_job"))
+docs = call("GET", "/v1/knowledge/documents?workspace=Research")[1]
+st = call("GET", "/v1/knowledge/status")[1]
+print("the same job finished after the restart:", j["status"])
+print("each file once:", len(docs) == len({d["path"] for d in docs}), "| field notes indexed:", sum(d["path"].startswith("drafts/field-note") for d in docs))
+print("every passage has its vector:", st["passages"] == st["vectors"], "| index state ok:", st["ok"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  indexing started: True
+  test service killed (like a power cut)
+  the same job finished after the restart: done
+  each file once: True | field notes indexed: 150
+  every passage has its vector: True | index state ok: True
+
+Terminal 1: after the kill the prompt comes back; paste the start line. It shows: database ready ...
+
+==============================================================================
+CHECK 7 - A damaged index is recovered
+==============================================================================
+WHAT IT PROVES: the vector store on disk is broken on purpose; the service still starts (the broken store is set aside),
+keyword search keeps working, and repair rebuilds every vector from the passages.
+
+Then in Terminal 1: press Ctrl+C.
+
+>>> PASTE (Terminal 2)
+Remove-Item -Recurse -Force "$d\data\vectors"; New-Item -ItemType Directory "$d\data\vectors" | Out-Null
+Set-Content "$d\data\vectors\chroma.sqlite3" ("this is not a database " * 500)
+Write-Host "vector store damaged"
+<<< END
+
+>>> PASTE (Terminal 1)
+& $py src\main.py --set hook_command=
+<<< END
+
+EXPECT (Terminal 1): ... listening on http://127.0.0.1:8095 ... Application startup complete.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+st = call("GET", "/v1/knowledge/status")[1]
+print("vectors left:", st["vectors"], "| problems found:", bool(st["problems"]), "| damaged store kept aside:", any(n.startswith("vectors-damaged-") for n in os.listdir(os.path.join(FOLDER, "data"))))
+print("keyword search still answers:", search("grant deadline")["passages"][0]["document"])
+j = wait(job("/v1/knowledge/repair", {}))
+print("repair:", j["status"], "| vectors added > 0:", j["result"]["vectors_added"] > 0, "| index state ok:", j["result"]["status"]["ok"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  vector store damaged
+  vectors left: 0 | problems found: True | damaged store kept aside: True
+  keyword search still answers: drafts/grant-2025.pdf
+  repair: done | vectors added > 0: True | index state ok: True
+
+==============================================================================
+CHECK 8 - Contradictions between documents are surfaced, not resolved
+==============================================================================
+WHAT IT PROVES: the two leave policies say different numbers of days; both values are shown with their source and date,
+marked as versions of the same document.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+r = search("How many days of annual leave do we get?")
+c = [x for x in r["conflicts"] if x["about"] == "annual leave"][0]
+print("conflict:", c["about"], "|", c["note"])
+for v in c["values"]:
+    print("  ", v["value"], "in", v["source"])
+print("all conflicts in the index:", sorted({x["about"] for x in call("GET", "/v1/knowledge/conflicts")[1]}))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  conflict: annual leave | different versions of the same document: check which one is current
+     21 days per year in leave-policy-2025.txt
+     24 days per year in leave-policy-2026.txt
+  all conflicts in the index: ['annual leave', 'budget', 'start date']
+
+==============================================================================
+CHECK 9 - Answers drawn from the documents, with their sources (documents assistant)
+==============================================================================
+WHAT IT PROVES: Claude answers only from the passages it found and cites them; the sources come with the answer and
+are kept with the conversation.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+call("PUT", "/v1/assistants/documents", {"workspaces": None})
+s, r = chat("When is the grant deadline?")
+print("status:", s, "| sources:", [x["document"] for x in r["sources"]][:3], "| tools:", r["tools_used"])
+print("cites a source:", "[" in r["reply"] and "#" in r["reply"], "| gives the date:", "2025" in r["reply"] and ("03" in r["reply"] or "march" in r["reply"].lower()))
+lines = call("GET", "/v1/conversations/" + r["conversation_id"] + "/messages")[1]
+print("sources kept with the reply:", bool(lines[1]["sources"]))
+'@ | & $py -
+<<< END
+
+EXPECT:
+  status: 200 | sources: ['drafts/grant-2025.pdf'] | tools: ['search_documents']
+  cites a source: True | gives the date: True
+  sources kept with the reply: True
+
+(Claude's wording differs every time; if a line says False, run the block once more - it is a live model.)
+
+==============================================================================
+CHECK 10 - Sensible when the documents do not contain the answer
+==============================================================================
+WHAT IT PROVES: a question the folder knows nothing about gets a plain 'not in your documents', no sources, no guess.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+s, r = chat("What is the tallest mountain on Mars?")
+print("sources:", r["sources"], "| says the documents do not contain it:", any(w in r["reply"].lower() for w in ("not", "no ", "don't", "doesn't")))
+print("the search found nothing:", search("What is the tallest mountain on Mars?")["answer_possible"] is False)
+'@ | & $py -
+<<< END
+
+EXPECT:
+  sources: [] | says the documents do not contain it: True
+  the search found nothing: True
+
+(If Claude adds general knowledge anyway, that is a False here - copy the output and ask.)
+
+==============================================================================
+CHECK 11 - Research across several documents (research assistant)
+==============================================================================
+WHAT IT PROVES: a question two documents answer differently: both are found and the answer names both versions.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+s, r = chat("Compare what the two charters say about the budget.", "research")
+docs = sorted({x["document"] for x in r["sources"]})
+print("documents used:", [d for d in docs if "charter" in d])
+print("names both amounts:", "50,000" in r["reply"] and "65,000" in r["reply"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  documents used: ['charter-v1.md', 'charter-v2 final.md']
+  names both amounts: True
+
+==============================================================================
+CHECK 12 - Tabular data (tables assistant)
+==============================================================================
+WHAT IT PROVES: Claude uses query_table to calculate (it does not add up in its head): totals per region, with the
+blank row skipped and the 'n/a' value reported; describe_table flags the mislabelled 'Date' column.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+s, r = chat("What is the total Amount per Region in sales.csv?", "tables")
+print("tools:", r["tools_used"], "| North total 2200 in the answer:", "2200" in r["reply"].replace(",", ""))
+s, r = chat("Describe the columns of budget.xlsx. Is any column mislabelled?", "tables")
+print("tools:", r["tools_used"], "| mentions the Date column:", "date" in r["reply"].lower())
+'@ | & $py -
+<<< END
+
+EXPECT:
+  tools: ['query_table'] | North total 2200 in the answer: True
+  tools: ['describe_table'] | mentions the Date column: True
+
+==============================================================================
+CHECK 13 - Who worked with whom on which project, and when (the knowledge graph)
+==============================================================================
+WHAT IT PROVES: Claude reads each document once and proposes facts; only facts quoted word for word from a document
+are kept, so the answer is right, not just plausible; each fact has its source.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+j = wait(job("/v1/knowledge/graph", {}))
+print("graph job:", j["status"], "| documents read:", j["result"]["documents"] > 0, "| facts kept:", j["result"]["facts_kept"] > 0)
+g = call("GET", "/v1/knowledge/graph?name=Ravi")[1]
+for p in g["projects"]:
+    print("  project:", p["project"], "| people:", sorted(p["people"]), "| from:", p["sources"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  graph job: done | documents read: True | facts kept: True
+    project: Project Alpha | people: ['Hannah Weber', 'Ravi Mehta'] | from: ['charter-v2 final.md']
+    project: soil tests | people: ['Ravi Mehta'] | from: ['methods.docx']
+
+(project names and roles are Claude's wording, e.g. 'Project Alpha' with Hannah Weber and Ravi Mehta,
+or 'soil tests' from methods.docx)
+
+==============================================================================
+CHECK 14 - A tracked quality score: did a change help or hurt?
+==============================================================================
+WHAT IT PROVES: a question set (written to a JSON file in the workspace) is scored; then rag_top_k is changed to 1
+(in config.toml, no restart) and scored again: the run says better, worse or the same, and which
+questions changed; every run is kept.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+qs = [{"question": "When is the grant deadline?", "expect": ["grant-2025.pdf"]},
+      {"question": "Who ran the soil tests?", "expect": ["methods.docx"]},
+      {"question": "What is the budget of project Alpha?", "expect": ["charter-v2"]},
+      {"question": "How many days of annual leave?", "expect": ["leave-policy-2026"]},
+      {"question": "What is the capital of Peru?", "expect": []}]
+json.dump(qs, open(os.path.join(FOLDER, "Research", "questions.json"), "w"))
+r = call("POST", "/v1/knowledge/eval", {"workspace": "Research", "path": "questions.json", "note": "first run"})[1]
+print("score:", r["score"], "of 100 for", r["questions"], "questions")
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("workspaces = ['$d\Research', '$d\Family']", "rag_exclude = ['private/*']", "llm_retries = 1", "llm_retry_wait_seconds = 1", "rag_top_k = 1"); Start-Sleep -Seconds 4
+<<< END
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+r = call("POST", "/v1/knowledge/eval", {"workspace": "Research", "path": "questions.json", "note": "rag_top_k 1"})[1]
+c = r["compared_with"]
+print("score now:", r["score"], "| before:", c["score"], "| verdict:", c["verdict"], "| now wrong:", c["now_wrong"])
+print("runs kept:", len(call("GET", "/v1/knowledge/evals")[1]))
+'@ | & $py -
+<<< END
+
+>>> PASTE (Terminal 2)
+Set-Content -Encoding ASCII $cfg @("workspaces = ['$d\Research', '$d\Family']", "rag_exclude = ['private/*']", "llm_retries = 1", "llm_retry_wait_seconds = 1"); Start-Sleep -Seconds 4
+<<< END
+
+EXPECT:
+  score: 100.0 of 100 for 5 questions
+  score now: 80.0 | before: 100.0 | verdict: worse | now wrong: ['How many days of annual leave?']
+  runs kept: 2
+
+(with only one passage per question, 'How many days of annual leave?' may lose the 2026 policy to the
+older one; the verdict line is what matters: worse or the same, and which question changed)
+
+==============================================================================
+CHECK 15 - Your keys are in no answer, file or database
+==============================================================================
+WHAT IT PROVES: both keys from your .env are searched for (never printed) in every answer, the logs, the observability
+files, the vector store and every byte of the test database.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+import glob
+keys = your_keys()
+answers = "".join(json.dumps(call("GET", p)[1]) for p in ("/v1/llm/providers", "/v1/llm/calls?limit=500", "/v1/knowledge/status", "/v1/knowledge/documents", "/v1/jobs", "/v1/conversations"))
+files = [f for f in glob.glob(os.path.join(FOLDER, "data", "**", "*"), recursive=True) if os.path.isfile(f)]
+found = [os.path.basename(f) for f in files if any(k.encode() in open(f, "rb").read() for k in keys)]
+print("keys in .env:", len(keys) >= 1, "| in any answer:", any(k in answers for k in keys), "| files searched:", len(files) > 10, "| files holding a key:", found)
+'@ | & $py -
+<<< END
+
+EXPECT:
+  keys in .env: True | in any answer: False | files searched: True | files holding a key: []
+
+==============================================================================
+CHECK 16 - Automated tests that need no network and no live model
+==============================================================================
+WHAT IT PROVES: 19 M6 tests with stand-in embeddings and models cover every deliverable; all M1-M6 tests pass together.
+
+>>> PASTE (Terminal 2)
+& $py -m pytest tests\test_knowledge.py -vv
+& $py -m pytest tests\test_api_knowledge.py
+& $py -m pytest
+<<< END
+
+EXPECT:
+  tests/test_knowledge.py::test_a_folder_of_mixed_formats_is_indexed_and_the_folder_above_stays_out PASSED
+  tests/test_knowledge.py::test_only_what_changed_is_processed_and_moves_keep_their_passages PASSED
+  tests/test_knowledge.py::test_a_crash_part_way_is_recovered PASSED
+  tests/test_knowledge.py::test_a_damaged_or_out_of_step_index_is_repaired PASSED
+  tests/test_knowledge.py::test_search_combines_keyword_and_meaning_and_explains_the_ranking PASSED
+  tests/test_knowledge.py::test_nothing_found_is_said_plainly PASSED
+  tests/test_knowledge.py::test_retrieval_keeps_to_the_workspaces_an_assistant_may_reach PASSED
+  tests/test_knowledge.py::test_contradictions_are_surfaced_not_resolved PASSED
+  tests/test_knowledge.py::test_quality_score_is_tracked_and_compared PASSED
+  tests/test_knowledge.py::test_tables_are_described_and_calculated_not_guessed PASSED
+  tests/test_knowledge.py::test_graph_keeps_only_facts_the_document_states PASSED
+  tests/test_knowledge.py::test_without_a_mistral_key_search_is_keyword_only_and_repair_adds_vectors_later PASSED
+  12 passed in <time>
+  7 passed in <time>
+  180 passed in <time>
+
+==============================================================================
+CHECK 17 - Observability of indexing and search
+==============================================================================
+WHAT IT PROVES: indexing, searches, repairs, quality runs and the damaged store are recorded in the M1 run records;
+embedding calls are in the model-call records with their cost.
+
+>>> PASTE (Terminal 2)
+@'
+import os, sys, time, json; sys.path.insert(0, os.environ["M6CHECK"]); from call import *
+print(sorted({r["event"] for r in records() if r["event"].startswith("kb.")}))
+e = [c for c in call("GET", "/v1/llm/calls?limit=500")[1] if c["model"] == "mistral-embed" and c["status"] == "ok"]
+print("embedding calls recorded:", len(e) > 0, "| with a cost:", all(c["cost"] > 0 for c in e), "|", e[0]["reason"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  ['kb.eval', 'kb.indexed', 'kb.repaired', 'kb.search', 'kb.vectors_damaged']
+  embedding calls recorded: True | with a cost: True | embedding (tokens estimated)
+
+==============================================================================
+CHECK 18 - The M6 plan
+==============================================================================
+WHAT IT PROVES: the one-page plan exists: risks, assumptions, what the brief did not say, done-when.
+
+>>> PASTE (Terminal 2)
+Get-Content docs\M6-plan.md | Select-String '^## '
+<<< END
+
+EXPECT:
+  ## Risks
+  ## Assumptions
+  ## Not clear from the brief (decided, see gap-log.md rows 45-54)
+  ## Done when
+
+==============================================================================
+CLEAN UP
+==============================================================================
+Terminal 1: press Ctrl+C (the test service stops with: stopped), then:
+>>> PASTE (Terminal 1)
+Remove-Item Env:ASSISTANT_DATA_DIR, Env:ASSISTANT_CONFIG_FILE, Env:ASSISTANT_ENV_FILE, Env:ASSISTANT_API_TOKEN, Env:ASSISTANT_PORT, Env:PORT -ErrorAction SilentlyContinue
+<<< END
+
+>>> PASTE (Terminal 2)
+Remove-Item Env:M6CHECK, Env:M6PORT, Env:M6TOKEN, Env:M6ENV -ErrorAction SilentlyContinue
+Remove-Item -Recurse -Force "$HOME\M6-check"
+git status
+<<< END
+
+EXPECT: git status lists only project files (the test folder was outside the repository).
+
+==============================================================================
+QUICK SUMMARY - which check proves which M6 deliverable (PDF pages 10-11)
+==============================================================================
+  Indexing a folder you choose, several kinds of documents, as a job .................. CHECK 2
+  Keyword + meaning search, re-ranked, with an explanation of how ..................... CHECK 3
+  Retrieval respects the access boundaries (workspaces, per assistant, excluded) ...... CHECK 4
+  Only what changed is processed; survives a crash; recovery from a damaged index ...... CHECK 5, 6, 7
+  A tracked quality score on your own question set: better or worse ................... CHECK 14
+  Contradictions between documents surfaced, not silently resolved .................... CHECK 8
+  Answers drawn from the documents that show their sources ............................ CHECK 9
+  Assistants for documents, for research across documents, and for tables ............. CHECK 9, 11, 12
+  Sensible behaviour when the documents do not contain the answer ..................... CHECK 10
+  Scenario: who worked with whom, on which project, and when ......................... CHECK 13
+  Tests without network; observability; keys never shown ............................. CHECK 16, 17, 15
+  Stretch: the state of the index; why a passage ranked where it did .................. CHECK 3
+  One-page plan ("Before you code") .................................................. CHECK 18
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE

@@ -1,0 +1,1961 @@
+==============================================================================
+M6-instructions-part3-of-4.txt
+M6 - knowledge and RAG - index a workspace folder (as a job), hybrid search with re-ranking, sources, access boundary, repair, quality score, contradictions, knowledge graph, document/research/table assistants  |  PART 3 OF 4
+==============================================================================
+Upgrades the project from M5 to M6. This part contains: Steps 0-9, 8 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M6-instructions-part3-of-4.txt.
+  2. In VS Code open the repository (on your milestone-6 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M6-instructions-part3-of-4.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3, then part 4. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.08: README.md - CHANGED in M6 (replaces the old file), 136 lines. adds the Knowledge from your documents (M6) section
+#>>>>> BEGIN STEP 4.08 >>>>> copy from the line below
+Write-ProjectFile 'README.md' @'
+# Local Desktop Assistant - Milestone 1 (foundation)
+
+Backend of a local-first desktop assistant. M1 provides settings from several sources, a data
+folder you choose, safe logging, an observability system and a test suite. Everything stays on
+your machine.
+
+## Set up (Windows PowerShell, Python 3.12)
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.\.venv\Scripts\python.exe -m pytest
+.\.venv\Scripts\python.exe src\main.py config check
+```
+
+## Run
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py                  # service; GET http://127.0.0.1:8080/health -> {"status": "ok"}
+.\.venv\Scripts\python.exe src\main.py config show      # each setting, its value and where it came from
+.\.venv\Scripts\python.exe src\main.py runs list        # observability runs
+.\.venv\Scripts\python.exe src\main.py --set port=9000  # override a setting for this run only
+```
+
+## Settings
+
+Sources, lowest to highest priority: **defaults < config.toml < .env < environment variables < --set**.
+
+| Setting | Default | Changes while running? |
+|---|---|---|
+| `log_level` (DEBUG/INFO/WARNING/ERROR) | INFO | yes |
+| `timezone` (IANA name, e.g. Asia/Kolkata) | UTC | yes |
+| `api_token`, `llm_api_key` (secrets) | empty | yes |
+| `host`, `port` (`PORT` also works) | 0.0.0.0, 8080 | no - restart needed |
+| `data_dir` (absolute path) | `%LOCALAPPDATA%\LocalAssistant\data` | no - restart needed |
+
+- **config.toml** lives in `%LOCALAPPDATA%\LocalAssistant\config.toml` (or `ASSISTANT_CONFIG_FILE`), e.g. `log_level = "DEBUG"`.
+- **.env** in the folder you start from; environment variables use the `ASSISTANT_` prefix, e.g. `ASSISTANT_DATA_DIR`.
+- A wrong setting stops the program with exit code 2 and names the setting, its source and what is allowed.
+- Edits to config.toml or .env are picked up within a second. Safe settings apply at once; for
+  `host`, `port` and `data_dir` the log says a restart is needed and the old value stays in use.
+
+## Data (M2)
+
+Everything is stored in one SQLite file, `assistant.db`, in the data folder. It is created and upgraded
+automatically (a backup is saved in `backups\` first). Link rules, conflict rules, history and how long
+data is kept are explained in plain terms in `docs/data-rules.md`.
+
+```powershell
+.\.venv\Scripts\python.exe src\main.py db status       # database version and record counts
+.\.venv\Scripts\python.exe src\main.py db migrate 1    # go back to schema version 1 (db migrate = latest)
+.\.venv\Scripts\python.exe src\main.py db retention    # what the next clean-up would remove
+.\.venv\Scripts\python.exe src\main.py db purge        # run the clean-up now
+.\.venv\Scripts\python.exe src\main.py search ghee     # full-text search in notes, tasks, messages
+```
+
+`trash_days` (default 30) and `history_days` (default 365) are settings like the others and change live.
+
+## Local API (M3)
+
+The service (`python src\main.py`) now serves the local API. Open **http://127.0.0.1:8080/docs** to try it in the
+browser: click **Authorize** and paste your token (`ASSISTANT_API_TOKEN` in `.env`). Rules for clients - errors,
+`If-Match`, `Idempotency-Key`, limits, workspaces, repeating events, hooks and versions - are in `docs/api-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/tasks -Headers $h
+```
+
+M3 settings (all change while running): `workspaces` (folders the assistant may touch, e.g.
+`workspaces = ['C:\Users\me\Work']`), `rate_limit_per_minute` (600), `max_request_bytes` (1048576), `hook_command`.
+
+## Background work (M4)
+
+Slow work runs in the background and survives restarts: reminders, a daily briefing, clean-ups and file
+imports. Open **http://127.0.0.1:8080/status** and paste your token to watch everything live. Rules - kinds,
+priorities, retries, dead jobs, missed runs, schedules, uploads, streams and cache - are in `docs/jobs-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+$b = '{"kind": "briefing", "at": "2026-12-21T07:00", "repeat": {"freq": "daily"}}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/schedules -Method Post -Headers $h -Body $b -ContentType "application/json"
+Invoke-RestMethod http://127.0.0.1:8080/v1/jobs -Headers $h
+```
+
+M4 settings (all change while running): `max_background_jobs` (2), `job_max_attempts` (5),
+`job_retry_seconds` (10), `max_upload_bytes` (209715200).
+
+## Assistants and the LLM gateway (M5)
+
+Put your Claude key in `.env` as `ANTHROPIC_API_KEY=...` (the M1 line `ASSISTANT_LLM_API_KEY=...` works too).
+Every model call goes through one gateway: checked default model, retries, fallbacks, a record of every try
+with its cost. Rules - keys, models and prices, retries and fallbacks, assistants, memory - are in
+`docs/llm-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+$b = '{"assistant": "calendar", "message": "What is on my calendar tomorrow?"}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/chat -Method Post -Headers $h -Body $b -ContentType "application/json"
+python src\main.py llm usage        # total cost so far
+python src\main.py llm default      # which model is used unless told otherwise
+```
+
+## Knowledge from your documents (M6)
+
+Put `MISTRAL_API_KEY=...` in `.env` (meaning-based search; without it search is keyword-only) and your folder in
+the `workspaces` setting. Index it, then ask the documents, research or tables assistant. Rules - formats,
+incremental indexing, repair, search and ranking, the boundary, contradictions, quality score, graph - are in
+`docs/rag-rules.md`.
+
+```powershell
+$h = @{ Authorization = "Bearer <your token>" }
+Invoke-RestMethod http://127.0.0.1:8080/v1/knowledge/index -Method Post -Headers $h -Body '{"workspace": "Research"}' -ContentType "application/json"
+$b = '{"assistant": "documents", "message": "What is the project budget?"}'
+Invoke-RestMethod http://127.0.0.1:8080/v1/chat -Method Post -Headers $h -Body $b -ContentType "application/json"
+```
+
+## Secrets and local data
+
+Secrets are accepted only from `.env` or environment variables, never from config.toml or `--set`,
+and are masked in logs, `config show` and observability files. `.gitignore` keeps `.env`,
+`config.toml`, `.venv` and any `data/`, `logs/`, `observability/` folder out of git. The setup
+creates a `.env` in the repository folder if there is none (it never overwrites yours). Put
+your keys there, one per line: `ASSISTANT_API_TOKEN=...` and `ASSISTANT_LLM_API_KEY=...`.
+
+## What was the system doing? (logs and observability)
+
+Inside the data folder (`config show` prints it):
+
+- `logs/assistant.log` - JSON lines, each with the `run_id` of the run that wrote it.
+- `observability/runs/<date>/<run_id>/run.json` - kind, status, start/end, duration, total cost.
+- `observability/runs/<date>/<run_id>/events.jsonl` - one line per step: time, status, duration, cost.
+
+To move your data (e.g. to an external drive), stop the service, move the folder and set `data_dir`.
+
+Design: `docs/M1-design-note.md`, `docs/data-rules.md`, `docs/api-rules.md`. Plans and decisions: `docs/M1-plan.md`, `docs/M2-plan.md`, `docs/M3-plan.md`, `docs/gap-log.md`.
+'@
+#<<<<< END STEP 4.08 <<<<< copy up to the line above
+You should see:    wrote README.md
+
+--- STEP 4.09: src/assistant/api_llm.py - CHANGED in M6 (replaces the old file), 243 lines. chat accepts the new assistants; per-assistant workspaces
+#>>>>> BEGIN STEP 4.09 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api_llm.py' @'
+"""M5 routes: the LLM gateway (providers, models, default, usage) and the assistants (chat, history, prompts).
+
+POST /v1/chat runs one assistant turn as an M4 job (work limiter, progress feed, cancel) and waits for it;
+wait=false returns the job at once. Conversations, transcripts and costs are read from SQLite, so they work
+with no connection. No response ever contains a key: providers only say whether one is set.
+"""
+
+import time
+from collections.abc import Callable
+from typing import Any, Literal
+
+from fastapi import APIRouter, FastAPI, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from .assistants import MAX_MESSAGE
+from .jobs import JobSystem
+from .redact import redact
+from .services import ServiceError
+from .settings import Settings
+
+WAIT_LIMIT = 600  # seconds POST /v1/chat waits before answering "still running" (the turn goes on)
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class ChatIn(Strict):
+    assistant: str = Field("general", description="general, personal, calendar, tasks, documents, research, tables")
+    message: str = Field(min_length=1, max_length=MAX_MESSAGE, examples=["Move my 10:00 meeting to 15:00"])
+    conversation_id: str | None = Field(None, description="continue this conversation; empty = start a new one")
+    model: str | None = Field(None, description="use this model for this turn instead of the default")
+    wait: bool = Field(True, description="false: return the job at once and follow it on /v1/progress")
+
+
+class ModelIn(Strict):
+    id: str = Field(examples=["claude-sonnet-5-5"])
+    provider: str = "anthropic"
+    label: str | None = None
+    input_price: float = Field(ge=0, description="US dollars per million input tokens")
+    output_price: float = Field(ge=0, description="US dollars per million output tokens")
+    long_threshold: int | None = None
+    long_input_price: float | None = None
+    long_output_price: float | None = None
+    tier: int = Field(2, ge=1, le=5, description="strength: 1 light ... 5 strongest (used for warnings)")
+    enabled: bool = True
+    notes: str = ""
+
+
+class ModelChange(Strict):
+    label: str | None = None
+    input_price: float | None = Field(None, ge=0)
+    output_price: float | None = Field(None, ge=0)
+    long_threshold: int | None = None
+    long_input_price: float | None = None
+    long_output_price: float | None = None
+    tier: int | None = Field(None, ge=1, le=5)
+    enabled: bool | None = None
+    notes: str | None = None
+
+
+class DefaultIn(Strict):
+    model: str
+    confirm: bool = Field(False, description="true = change it even though it is stronger or more expensive")
+
+
+class CheckIn(Strict):
+    model: str
+    against: str | None = None
+
+
+class AssistantChange(Strict):
+    model: str | None = Field(None, description="this assistant's own model; null = use the default model")
+    style: str | None = Field(None, max_length=500, examples=["short answers, no lists"])
+    prompt_version: int | None = Field(None, ge=1, description="which version of its wording to use")
+    workspaces: list[str] | None = Field(None, description="workspaces it may draw on; null = every workspace (M6)")
+    confirm: bool = False
+
+
+class PromptIn(Strict):
+    text: str = Field(min_length=20, max_length=8000)
+    note: str = Field("", max_length=500, examples=["shorter answers, asks before guessing"])
+
+
+class FeedbackIn(Strict):
+    rating: Literal["up", "down"]
+    reason: str = Field("", max_length=1000)
+
+
+class Relayed(ServiceError):
+    """An error raised inside a job, passed on to the caller with its own status and code."""
+
+    def __init__(self, status: int, code: str, message: str, details: dict[str, Any]) -> None:
+        super().__init__(message, details)
+        self.status, self.code = status, code
+
+
+def install(app: FastAPI, v1: APIRouter, jobs: JobSystem, settings: Callable[[], Settings]) -> None:
+    helpers = jobs.assistants
+    gateway = helpers.gateway
+
+    # ---------------------------------------------------------------- chat and conversations
+    @v1.post("/chat", tags=["assistants"])
+    def chat(body: ChatIn) -> Any:
+        """One turn with an assistant. Errors keep their meaning: 422 model_unavailable, 503 llm_exhausted
+        (every retry and fallback used up; details.tried lists them), 502 llm_failed."""
+        if body.model:
+            checked = gateway.check(body.model, probe=False)
+            if not checked["ok"]:
+                raise Relayed(422, "model_unavailable", "; ".join(checked["problems"]), checked)
+        if body.assistant not in helpers.wordings:
+            raise Relayed(
+                422,
+                "invalid_input",
+                f"no assistant called {body.assistant!r}; there are: {', '.join(helpers.wordings)}",
+                {"field": "assistant"},
+            )
+        if body.conversation_id:
+            helpers.services.get("conversation", body.conversation_id)
+        payload = {**body.model_dump(exclude={"wait"}), "message": redact(body.message)}  # keys never stored
+        job = jobs.enqueue("assistant", payload)
+        if not body.wait:
+            return JSONResponse(
+                {
+                    "job_id": job["id"],
+                    "status": job["status"],
+                    "why": job["why"],
+                    "follow": f"/v1/jobs/{job['id']} or the live feed /v1/progress",
+                },
+                status_code=202,
+            )
+        end = time.monotonic() + WAIT_LIMIT
+        while time.monotonic() < end:
+            job = jobs.get(job["id"])
+            if job["status"] == "done":
+                return {**job["result"], "job_id": job["id"]}
+            if job["status"] == "dead":
+                e = job["errors"][-1]
+                raise Relayed(
+                    e.get("status", 500),
+                    e.get("code", "assistant_failed"),
+                    e.get("message", e["error"]),
+                    {**e.get("details", {}), "job_id": job["id"]},
+                )
+            if job["status"] == "cancelled":
+                raise Relayed(409, "cancelled", job["why"], {"job_id": job["id"]})
+            time.sleep(0.1)
+        return JSONResponse(
+            {"job_id": job["id"], "status": job["status"], "why": "still running; follow the job"}, status_code=202
+        )
+
+    @v1.get("/conversations", tags=["assistants"])
+    def conversations() -> Any:
+        """Every conversation, newest first (works offline)."""
+        return helpers.conversations()
+
+    @v1.get("/conversations/{conversation_id}/messages", tags=["assistants"])
+    def transcript(conversation_id: str) -> Any:
+        """The whole conversation, with which assistant, wording version, models and cost made each reply."""
+        return helpers.transcript(conversation_id)
+
+    @v1.post("/messages/{message_id}/feedback", tags=["assistants"])
+    def feedback(message_id: str, body: FeedbackIn) -> Any:
+        """Rate an assistant reply (thumbs up/down and why); shown per wording version."""
+        return helpers.rate(message_id, body.rating, body.reason)
+
+    # ---------------------------------------------------------------- assistants and their wording
+    @v1.get("/assistants", tags=["assistants"])
+    def assistants() -> Any:
+        return helpers.every()
+
+    @v1.put("/assistants/{name}", tags=["assistants"])
+    def configure(name: str, body: AssistantChange) -> Any:
+        """Change an assistant's own model (checked like the default), style, or wording version."""
+        changes = {k: getattr(body, k) for k in body.model_fields_set if k != "confirm"}
+        return helpers.configure(name, changes, body.confirm)
+
+    @v1.get("/assistants/{name}/prompts", tags=["assistants"])
+    def prompts(name: str) -> Any:
+        """Every version of the assistant's wording, with replies, ratings and average cost - to compare them."""
+        return helpers.prompts(name)
+
+    @v1.post("/assistants/{name}/prompts", tags=["assistants"], status_code=201)
+    def add_prompt(name: str, body: PromptIn) -> Any:
+        """A new version of the wording; it is used from now on (go back with PUT prompt_version)."""
+        return helpers.add_prompt(name, body.text, body.note)
+
+    # ---------------------------------------------------------------- the gateway
+    @v1.get("/llm/providers", tags=["llm"])
+    def providers() -> Any:
+        """Providers, whether each can be used now (package installed, key set - never the key) and its models."""
+        return gateway.providers_list()
+
+    @v1.get("/llm/models", tags=["llm"])
+    def models() -> Any:
+        """The catalog: every model with provider, prices per million tokens, strength tier, enabled, default."""
+        return gateway.models()
+
+    @v1.post("/llm/models", tags=["llm"], status_code=201)
+    def add_model(body: ModelIn) -> Any:
+        values = body.model_dump(exclude={"id"}, exclude_none=True)
+        values["label"] = values.get("label") or body.id
+        return gateway.add_model(body.id, values)
+
+    @v1.patch("/llm/models/{model_id}", tags=["llm"])
+    def update_model(model_id: str, body: ModelChange) -> Any:
+        """Change prices, tier, label or enable/disable (the default model cannot be disabled)."""
+        return gateway.update_model(model_id, body.model_dump(exclude_unset=True))
+
+    @v1.get("/llm/default", tags=["llm"])
+    def get_default() -> Any:
+        return {"default": gateway.default(), "fallbacks": list(settings().llm_fallbacks)}
+
+    @v1.put("/llm/default", tags=["llm"])
+    def set_default(body: DefaultIn) -> Any:
+        """Checked first: 422 if unknown/disabled/no key/not offered; 409 confirm_needed if notably stronger or
+        more expensive (send confirm: true to go ahead)."""
+        return gateway.set_default(body.model, body.confirm)
+
+    @v1.post("/llm/check", tags=["llm"])
+    def check(body: CheckIn) -> Any:
+        """What would happen if this model were used: problems (stop) and warnings, without changing anything."""
+        return gateway.check(body.model, body.against)
+
+    @v1.get("/llm/usage", tags=["llm"])
+    def usage(
+        since: str | None = None,
+        until: str | None = None,
+        by: Literal["model", "assistant", "day", "provider", "status", "prompt"] = "model",
+    ) -> Any:
+        """Total cost and tokens (all tries, failed ones too), grouped, plus the most expensive requests."""
+        return gateway.usage(since, until, by)
+
+    @v1.get("/llm/requests/{request_id}", tags=["llm"])
+    def request(request_id: str) -> Any:
+        """Which model handled one request and why, with every try before it."""
+        return gateway.request(request_id)
+
+    @v1.get("/llm/calls", tags=["llm"])
+    def calls(turn_id: str | None = None, limit: int = Query(20, ge=1, le=500)) -> Any:
+        """The stored record of each model call: input, output, tokens, cost, time, failure kind, reason."""
+        return gateway.calls(turn_id=turn_id, limit=limit)
+'@
+#<<<<< END STEP 4.09 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api_llm.py
+
+--- STEP 4.10: src/assistant/app.py - CHANGED in M6 (replaces the old file), 282 lines. starts knowledge with the service
+#>>>>> BEGIN STEP 4.10 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/app.py' @'
+"""Command line (see README "Run") and the local health service."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import socket
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+from . import db, logs, retention
+from .observe import OBSERVER
+from .redact import add_secret
+from .settings import SECRETS, Settings, SettingsError, SettingsManager
+from .store import KINDS, Store
+
+log = logging.getLogger("assistant")
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Refuses a port that another program already uses (Windows would otherwise share it silently)."""
+
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self) -> None:
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def bind_socket(host: str, port: int) -> socket.socket:
+    """Listen on host:port, refusing a port another program uses (Windows would otherwise share it)."""
+    sock = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
+    if os.name == "nt":
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    sock.listen(128)
+    return sock
+
+
+class HealthHandler(BaseHTTPRequestHandler):
+    """Same contract as the baseline: every GET returns 200 {"status": "ok"}."""
+
+    def do_GET(self) -> None:
+        with OBSERVER.step("http.get", path=urlsplit(self.path).path):
+            body = json.dumps({"status": "ok"}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        log.debug("http %s", format % args)
+
+
+def _remember_secrets(settings: Settings) -> None:
+    for name in SECRETS:  # masked wherever they could appear: logs, observability, stored model calls
+        add_secret(getattr(settings, name).value)
+
+
+def _open_store(s: Settings) -> Store:
+    """Open the database (created or upgraded automatically, with a backup first)."""
+    return Store.open(s.data_dir)
+
+
+def serve(manager: SettingsManager) -> int:
+    s = manager.settings
+    try:
+        s.data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        print(f"cannot use the data folder {s.data_dir}: {exc}", file=sys.stderr)
+        return 2
+    _remember_secrets(s)
+    OBSERVER.configure(s.data_dir)
+    logs.setup(s.log_level, s.data_dir / "logs")
+    manager.subscribe(lambda new: (logging.getLogger().setLevel(new.log_level), _remember_secrets(new)))
+    with OBSERVER.run("serve", host=s.host, port=s.port):
+        store = _open_store(s)
+        with OBSERVER.step("retention.purge"):
+            removed = retention.purge(store, manager.settings.trash_days, manager.settings.history_days)
+        log.info(
+            "database ready (version %s); clean-up removed: %s", db.current_version(store.conn), removed or "nothing"
+        )
+        try:
+            sock = bind_socket(s.host, s.port)
+        except OSError as exc:
+            log.error(
+                "port %s is already in use by another program (%s). Stop that program or use --set port=9000",
+                s.port,
+                exc,
+            )
+            store.close()
+            return 2
+        import uvicorn  # imported here so the quick commands (config, db, search) start fast
+
+        from .api import create_app
+        from .feed import Feed
+        from .hooks import Hooks
+        from .jobs import JobSystem
+        from .services import Services
+        from .uploads import Uploads
+
+        hooks = Hooks(lambda: manager.settings.hook_command)
+        services = Services(store, lambda: manager.settings, hooks)
+        jobs = JobSystem(s.data_dir, lambda: manager.settings, hooks, Feed())  # background work (M4)
+        uploads = Uploads(jobs)
+        from .assistants import attach
+
+        attach(jobs)  # M5: assistant turns run as background jobs through the LLM gateway
+        from .knowledge import attach as attach_knowledge
+
+        attach_knowledge(jobs)  # M6: indexing as jobs, document search, the documents/research/tables assistants
+        expired = uploads.forget_unfinished()
+        manager.subscribe(lambda new: jobs.replan())  # "local" schedules follow a changed timezone
+        server = uvicorn.Server(
+            uvicorn.Config(create_app(services, lambda: manager.settings, jobs), log_config=None, access_log=False)
+        )
+        jobs.start()
+        log.info("background jobs: up to %s at once; unfinished uploads forgotten: %s", s.max_background_jobs, expired)
+        manager.watch()
+        if not s.api_token.value:
+            log.warning("no API token is set: /v1 answers 503 until you put ASSISTANT_API_TOKEN=... in .env")
+        log.info("listening on http://127.0.0.1:%s (docs: /docs, Ctrl+C to stop); data folder: %s", s.port, s.data_dir)
+        try:
+            server.run(sockets=[sock])
+        except KeyboardInterrupt:  # uvicorn has already shut down cleanly; Ctrl+C is the normal way to stop
+            log.info("stopped")
+        finally:
+            jobs.stop()
+            manager.stop()
+            sock.close()
+            jobs.store.close()
+            store.close()
+    return 0
+
+
+def _db_command(words: list[str], s: Settings) -> int:
+    """db status | db migrate [VERSION] | db retention | db purge | search WORDS..."""
+    OBSERVER.configure(s.data_dir)
+    with OBSERVER.run("search" if words[0] == "search" else " ".join(words[:2])):  # never the search text
+        if words[:2] == ["db", "status"]:
+            conn = db.connect(s.data_dir / "assistant.db")
+            print(
+                f"database : {s.data_dir / 'assistant.db'}\nversion  : {db.current_version(conn)} (latest {db.LATEST})"
+            )
+            if db.current_version(conn) >= 1:
+                for kind, spec in KINDS.items():
+                    count = conn.execute(f"SELECT COUNT(*) FROM {spec.table} WHERE deleted_at IS NULL").fetchone()[0]
+                    print(f"{kind:13}: {count}")
+            conn.close()
+        elif words[:2] == ["db", "migrate"] and len(words) <= 3:
+            conn = db.connect(s.data_dir / "assistant.db")
+            target = int(words[2]) if len(words) == 3 else db.LATEST
+            steps = db.migrate(conn, target, backup_dir=s.data_dir / "backups")
+            print("\n".join(steps) or f"already at version {target}")
+            conn.close()
+        elif words in (["db", "retention"], ["db", "purge"]):
+            store = _open_store(s)
+            if words[1] == "retention":
+                items = retention.preview(store, s.trash_days, s.history_days)
+                for item in items:
+                    print(f"{item['kind']:13} {item['id']}  - {item['reason']}")
+                print(f"{len(items)} item(s) would be removed by the next clean-up")
+            else:
+                print(f"removed: {retention.purge(store, s.trash_days, s.history_days) or 'nothing'}")
+            store.close()
+        elif words[0] == "search" and len(words) > 1:
+            store = _open_store(s)
+            for hit in store.search(" ".join(words[1:])):
+                print(f"{hit['kind']:8} {hit['record_id']}  {hit['title']}  {hit['snippet']}")
+            store.close()
+        else:
+            return -1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="main.py", description="Local Desktop Assistant")
+    parser.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="override a setting for this run only (repeatable)",
+    )
+    parser.add_argument(
+        "command",
+        nargs="*",
+        help="serve (default) | config check | config show | runs list | db status | db migrate [VERSION] | "
+        "db retention | db purge | search WORDS | llm models | llm usage [model|assistant|day|prompt] | "
+        "llm default [MODEL [yes]]",
+    )
+    args = parser.parse_args(argv)
+    words = args.command or ["serve"]
+    command = " ".join(words)
+    try:
+        manager = SettingsManager(args.set)
+    except SettingsError as exc:
+        print(f"Configuration problem - nothing was started.\n{exc}", file=sys.stderr)
+        return 2
+    s = manager.settings
+    if command == "serve":
+        return serve(manager)
+    if command == "config check":
+        print("Configuration OK")
+    elif command == "config show":
+        print(f"config file : {manager.files[0]}\n.env file   : {manager.files[1]}")
+        for name, source in manager.sources.items():
+            print(f"{name:12}: {getattr(s, name)!s:40} from {source}")
+    elif command == "runs list":
+        OBSERVER.configure(s.data_dir)
+        for run in OBSERVER.list_runs():
+            print(f"{run['run_id']}  {run['kind']:10} {run['status']:8} {run.get('duration_ms', '-')} ms")
+    elif words[0] == "llm":
+        return _llm_command(words, s, parser)
+    elif words[0] in ("db", "search"):
+        try:
+            if _db_command(words, s) == 0:
+                return 0
+        except (db.DatabaseError, ValueError) as exc:
+            print(f"Database problem: {exc}", file=sys.stderr)
+            return 2
+        parser.error(f"unknown command {command!r}")
+    else:
+        parser.error(f"unknown command {command!r}")
+    return 0
+
+
+def _llm_command(words: list[str], s: Settings, parser: argparse.ArgumentParser) -> int:
+    """LLM gateway from the command line: models and prices, total cost, the default model (checked)."""
+    from .gateway import Gateway
+    from .services import ServiceError
+
+    store = Store.open(s.data_dir)
+    gateway = Gateway(store, lambda: s)
+    try:
+        if words[1:] == ["models"]:
+            for m in gateway.models():
+                mark = "default" if m["default"] else ("" if m["enabled"] else "disabled")
+                print(
+                    f"{m['id']:22} {m['provider']:10} tier {m['tier']}  ${m['input_price']:g} in / "
+                    f"${m['output_price']:g} out per million tokens  {mark}"
+                )
+        elif words[1:2] == ["usage"] and len(words) <= 3:
+            u = gateway.usage(by=words[2] if len(words) == 3 else "model")
+            print(
+                f"total cost: ${u['total_cost_usd']:.6f} for {u['requests']} requests ({u['calls']} model calls, "
+                f"{u['failed']} failed, {u['skipped']} skipped)"
+            )
+            for g in u["groups"]:
+                print(
+                    f"  {g['name']:28} ${g['cost']:.6f}  {g['calls']} calls  {g['input_tokens']} in / "
+                    f"{g['output_tokens']} out tokens"
+                )
+        elif words[1:2] == ["default"] and len(words) <= 4:
+            if len(words) == 2:
+                print(f"default model: {gateway.default()}  (fallbacks: {', '.join(s.llm_fallbacks) or 'none'})")
+            else:
+                r = gateway.set_default(words[2], confirm=words[3:] == ["yes"])
+                print(f"default model is now {r['default']} (was {r['previous']})")
+                for w in r["warnings"]:
+                    print(f"  warning: {w}")
+        else:
+            parser.error(f"unknown command {' '.join(words)!r}")
+    except ServiceError as exc:
+        print(f"Not done: {exc}", file=sys.stderr)
+        if exc.code == "confirm_needed":
+            print(f"To change it anyway: python src\\main.py llm default {words[2]} yes", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+    return 0
+'@
+#<<<<< END STEP 4.10 <<<<< copy up to the line above
+You should see:    wrote src/assistant/app.py
+
+--- STEP 4.11: src/assistant/db.py - CHANGED in M6 (replaces the old file), 269 lines. adds migration 6: documents, passages, keyword index, quality runs, knowledge graph, embedding model
+#>>>>> BEGIN STEP 4.11 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/db.py' @'
+"""SQLite database: connection, transactions and versioned schema migrations (up and down).
+
+The schema version lives in PRAGMA user_version. Each migration runs in one transaction, so a
+crash or power cut leaves the database at the old or the new version, never in between.
+A copy of the database is saved in <data_dir>/backups before any version change.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+
+KEEP_BACKUPS = 5
+_COMMON = "created_at TEXT NOT NULL, updated_at TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 1, deleted_at TEXT"
+
+
+class DatabaseError(RuntimeError):
+    """The database cannot be used as it is; the message says why and what to do."""
+
+
+@dataclass(frozen=True)
+class Migration:
+    version: int
+    name: str
+    up: str
+    down: str
+
+
+MIGRATIONS = [
+    Migration(
+        1,
+        "initial tables",
+        f"""
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, {_COMMON});
+CREATE TABLE tasks (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '', due_at TEXT, done INTEGER NOT NULL DEFAULT 0, {_COMMON});
+CREATE TABLE events (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, start_at TEXT NOT NULL, end_at TEXT NOT NULL, location TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE notes (id TEXT PRIMARY KEY, project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '[]', {_COMMON});
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL DEFAULT '', {_COMMON});
+CREATE TABLE messages (id TEXT PRIMARY KEY,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant', 'system', 'tool')), content TEXT NOT NULL,
+    created_at TEXT NOT NULL);
+CREATE TABLE workflows (id TEXT PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL DEFAULT '{{}}', {_COMMON});
+CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, expires_at TEXT, {_COMMON});
+CREATE TABLE history (id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, record_id TEXT NOT NULL,
+    version INTEGER NOT NULL, op TEXT NOT NULL, data TEXT NOT NULL, changed_at TEXT NOT NULL);
+CREATE INDEX history_record ON history (kind, record_id, version);
+CREATE INDEX tasks_project ON tasks (project_id);
+CREATE INDEX events_project ON events (project_id);
+CREATE INDEX notes_project ON notes (project_id);
+CREATE INDEX messages_conversation ON messages (conversation_id);
+CREATE VIRTUAL TABLE search_index USING fts5(kind UNINDEXED, record_id UNINDEXED, title, body,
+    tokenize = 'unicode61 remove_diacritics 2');
+""",
+        """
+DROP TABLE search_index; DROP TABLE history; DROP TABLE memories; DROP TABLE workflows; DROP TABLE messages;
+DROP TABLE conversations; DROP TABLE notes; DROP TABLE events; DROP TABLE tasks; DROP TABLE projects;
+""",
+    ),
+    Migration(
+        2,
+        "tasks: done flag becomes status (open / done / cancelled), existing data converted",
+        """
+ALTER TABLE tasks ADD COLUMN status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'done', 'cancelled'));
+UPDATE tasks SET status = CASE WHEN done THEN 'done' ELSE 'open' END;
+ALTER TABLE tasks DROP COLUMN done;
+UPDATE history SET data = json_set(json_remove(data, '$.done'), '$.status',
+    CASE WHEN json_extract(data, '$.done') THEN 'done' ELSE 'open' END) WHERE kind = 'task';
+""",
+        """
+ALTER TABLE tasks ADD COLUMN done INTEGER NOT NULL DEFAULT 0;
+UPDATE tasks SET done = (status = 'done');
+ALTER TABLE tasks DROP COLUMN status;
+UPDATE history SET data = json_set(json_remove(data, '$.status'), '$.done',
+    json_extract(data, '$.status') = 'done') WHERE kind = 'task';
+""",
+    ),
+    Migration(
+        3,
+        "events: time zone, repeat rule and exceptions; remembered request keys (safe retries)",
+        """
+ALTER TABLE events ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC';
+ALTER TABLE events ADD COLUMN recurrence TEXT;
+ALTER TABLE events ADD COLUMN exceptions TEXT NOT NULL DEFAULT '{}';
+CREATE TABLE idempotency (key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, status INTEGER NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL);
+""",
+        """
+DROP TABLE idempotency;
+ALTER TABLE events DROP COLUMN exceptions;
+ALTER TABLE events DROP COLUMN recurrence;
+ALTER TABLE events DROP COLUMN timezone;
+UPDATE history SET data = json_remove(data, '$.timezone', '$.recurrence', '$.exceptions') WHERE kind = 'event';
+""",
+    ),
+    Migration(
+        4,
+        "background work: job queue, schedules, resumable uploads, paused queue parts",
+        """
+CREATE TABLE jobs (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    priority INTEGER NOT NULL DEFAULT 5, status TEXT NOT NULL
+    CHECK (status IN ('queued', 'running', 'done', 'dead', 'cancelled', 'dropped')),
+    attempts INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL, run_after TEXT NOT NULL,
+    created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, reason TEXT, errors TEXT NOT NULL DEFAULT '[]',
+    result TEXT, progress REAL NOT NULL DEFAULT 0, cancel_requested INTEGER NOT NULL DEFAULT 0,
+    schedule_id TEXT, due_at TEXT);
+CREATE INDEX jobs_ready ON jobs (status, priority, run_after);
+CREATE TABLE schedules (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL DEFAULT '{}',
+    start_at TEXT NOT NULL, timezone TEXT NOT NULL, recurrence TEXT, next_run_at TEXT, last_due_at TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+CREATE TABLE uploads (id TEXT PRIMARY KEY, filename TEXT NOT NULL, size INTEGER NOT NULL,
+    content_type TEXT NOT NULL, sha256 TEXT, received INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL,
+    detail TEXT, job_id TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE queue_paused (kind TEXT PRIMARY KEY, paused_at TEXT NOT NULL);
+""",
+        "DROP TABLE queue_paused; DROP TABLE uploads; DROP TABLE schedules; DROP TABLE jobs;",
+    ),
+    Migration(
+        5,
+        "LLM gateway and assistants: model catalog with prices, default model, usage records, prompt versions",
+        # Prices in US dollars per million tokens, from Anthropic's price list on 2026-12-16; change them with
+        # PATCH /v1/llm/models/<id>. tier = strength (1 = light ... 4 = strongest), used for the warnings.
+        # Haiku 5.5 costs more when one prompt is over 100,000 tokens (long_*).
+        """
+CREATE TABLE llm_models (id TEXT PRIMARY KEY, provider TEXT NOT NULL, label TEXT NOT NULL,
+    input_price REAL NOT NULL CHECK (input_price >= 0), output_price REAL NOT NULL CHECK (output_price >= 0),
+    long_threshold INTEGER, long_input_price REAL, long_output_price REAL,
+    tier INTEGER NOT NULL DEFAULT 2 CHECK (tier BETWEEN 1 AND 5), enabled INTEGER NOT NULL DEFAULT 1,
+    notes TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL);
+INSERT INTO llm_models VALUES
+    ('claude-haiku-5-5', 'anthropic', 'Claude Haiku 5.5', 0.10, 0.50, 100000, 0.50, 2.50, 1, 1,
+     'fast and cheapest', '2026-12-16T00:00:00+00:00'),
+    ('claude-sonnet-5-5', 'anthropic', 'Claude Sonnet 5.5', 2.00, 10.00, NULL, NULL, NULL, 2, 1,
+     'balanced', '2026-12-16T00:00:00+00:00'),
+    ('claude-opus-5-5', 'anthropic', 'Claude Opus 5.5', 4.00, 20.00, NULL, NULL, NULL, 3, 1,
+     'strong', '2026-12-16T00:00:00+00:00'),
+    ('claude-fable-5-2', 'anthropic', 'Claude Fable 5.2', 8.00, 40.00, NULL, NULL, NULL, 4, 1,
+     'strongest, most expensive', '2026-12-16T00:00:00+00:00');
+CREATE TABLE llm_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT INTO llm_state VALUES ('default_model', 'claude-haiku-5-5');
+CREATE TABLE llm_calls (id TEXT PRIMARY KEY, request_id TEXT NOT NULL, attempt INTEGER NOT NULL,
+    turn_id TEXT, assistant TEXT, conversation_id TEXT, prompt_version INTEGER, model TEXT NOT NULL,
+    provider TEXT NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('ok', 'error', 'skipped')),
+    error_kind TEXT, error TEXT, input TEXT NOT NULL, output TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0, cost REAL NOT NULL DEFAULT 0, latency_ms REAL NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL);
+CREATE INDEX llm_calls_request ON llm_calls (request_id, attempt);
+CREATE INDEX llm_calls_time ON llm_calls (created_at);
+CREATE TABLE prompts (assistant TEXT NOT NULL, version INTEGER NOT NULL, text TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, PRIMARY KEY (assistant, version));
+CREATE TABLE assistants (name TEXT PRIMARY KEY, model TEXT, style TEXT NOT NULL DEFAULT '',
+    prompt_version INTEGER, updated_at TEXT NOT NULL);
+CREATE TABLE replies (message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL, assistant TEXT NOT NULL, prompt_version INTEGER NOT NULL, turn_id TEXT NOT NULL,
+    models TEXT NOT NULL, cost REAL NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE feedback (message_id TEXT PRIMARY KEY REFERENCES replies(message_id) ON DELETE CASCADE,
+    rating TEXT NOT NULL CHECK (rating IN ('up', 'down')), reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+""",
+        "DROP TABLE feedback; DROP TABLE replies; DROP TABLE assistants; DROP TABLE prompts; DROP TABLE llm_calls; "
+        "DROP TABLE llm_state; DROP TABLE llm_models;",
+    ),
+    Migration(
+        6,
+        "knowledge (RAG): documents, passages, keyword index, quality-score runs, knowledge graph, embedding model",
+        # The meaning-based (vector) side lives in Chroma (data folder/vectors); passages and their text are here,
+        # so the vector side can always be rebuilt from this database.
+        """
+CREATE TABLE kb_docs (id TEXT PRIMARY KEY, workspace TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL,
+    family TEXT NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, modified_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('indexed', 'duplicate', 'no_text', 'skipped', 'failed')),
+    detail TEXT NOT NULL DEFAULT '', chunks INTEGER NOT NULL DEFAULT 0, indexed_at TEXT NOT NULL,
+    graph_at TEXT, UNIQUE (workspace, path));
+CREATE INDEX kb_docs_sha ON kb_docs (sha256);
+CREATE TABLE kb_chunks (id TEXT PRIMARY KEY, doc_id TEXT NOT NULL REFERENCES kb_docs(id) ON DELETE CASCADE,
+    n INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE INDEX kb_chunks_doc ON kb_chunks (doc_id, n);
+CREATE VIRTUAL TABLE kb_fts USING fts5(chunk_id UNINDEXED, text, tokenize = 'unicode61 remove_diacritics 2');
+CREATE TABLE kb_evals (id TEXT PRIMARY KEY, created_at TEXT NOT NULL, score REAL NOT NULL, questions INTEGER NOT NULL,
+    config TEXT NOT NULL, results TEXT NOT NULL);
+CREATE TABLE kb_graph (id TEXT PRIMARY KEY, a TEXT NOT NULL, rel TEXT NOT NULL, b TEXT NOT NULL, date TEXT,
+    source TEXT NOT NULL, evidence TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX kb_graph_a ON kb_graph (a);
+CREATE INDEX kb_graph_b ON kb_graph (b);
+ALTER TABLE llm_models ADD COLUMN kind TEXT NOT NULL DEFAULT 'chat';
+INSERT INTO llm_models (id, provider, label, input_price, output_price, tier, enabled, notes, updated_at, kind)
+    VALUES ('mistral-embed', 'mistral', 'Mistral Embed', 0.10, 0, 1, 1, 'text embeddings for meaning-based search',
+    '2026-12-16T00:00:00+00:00', 'embedding');
+ALTER TABLE assistants ADD COLUMN workspaces TEXT;
+ALTER TABLE replies ADD COLUMN sources TEXT NOT NULL DEFAULT '[]';
+""",
+        "DELETE FROM llm_models WHERE kind = 'embedding'; ALTER TABLE llm_models DROP COLUMN kind; "
+        "ALTER TABLE assistants DROP COLUMN workspaces; ALTER TABLE replies DROP COLUMN sources; "
+        "DROP TABLE kb_graph; DROP TABLE kb_evals; DROP TABLE kb_fts; DROP TABLE kb_chunks; DROP TABLE kb_docs;",
+    ),
+]
+LATEST = MIGRATIONS[-1].version
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    """Open the database with the settings every connection needs."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=10, isolation_level=None, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")  # enforce the link rules
+    conn.execute("PRAGMA journal_mode = WAL")  # readers never block the writer; crash-safe
+    conn.execute("PRAGMA synchronous = FULL")  # a committed change survives a power cut
+    conn.execute("PRAGMA busy_timeout = 10000")  # a second writer waits instead of failing
+    return conn
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """All or nothing: commit at the end, roll back on any error (or a crash)."""
+    conn.execute("BEGIN IMMEDIATE")  # take the write lock now, so read-check-write is safe
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    conn.execute("COMMIT")
+
+
+def current_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def backup(conn: sqlite3.Connection, folder: Path, label: str) -> Path:
+    """Copy the whole database to folder; keep only the newest KEEP_BACKUPS copies."""
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / f"assistant-{datetime.now(UTC).strftime('%Y%m%dT%H%M%S%fZ')}-{label}.db"
+    with sqlite3.connect(target) as copy:
+        conn.backup(copy)
+    copy.close()
+    for old in sorted(folder.glob("assistant-*.db"))[:-KEEP_BACKUPS]:
+        old.unlink()
+    return target
+
+
+def migrate(conn: sqlite3.Connection, target: int = LATEST, backup_dir: Path | None = None) -> list[str]:
+    """Move the schema to version target (up or down), one step per transaction. Returns what was done."""
+    current = current_version(conn)
+    if current > LATEST:
+        raise DatabaseError(
+            f"the database is at version {current}, but this program only knows up to version {LATEST}. "
+            "Use a newer version of the program; nothing was changed."
+        )
+    if not 0 <= target <= LATEST:
+        raise DatabaseError(f"unknown database version {target}; valid versions are 0 to {LATEST}")
+    if current != target and current > 0 and backup_dir is not None:
+        backup(conn, backup_dir, f"v{current}")
+    done = []
+    steps = MIGRATIONS[current:target] if target > current else reversed(MIGRATIONS[target:current])
+    for step in steps:
+        sql, new = (step.up, step.version) if target > current else (step.down, step.version - 1)
+        try:
+            conn.executescript(f"BEGIN IMMEDIATE;\n{sql}\nPRAGMA user_version = {new};\nCOMMIT;")
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise DatabaseError(f"migration to version {new} failed and was undone: {exc}") from exc
+        done.append(f"{'up' if target > current else 'down'} to version {new}: {step.name}")
+    return done
+'@
+#<<<<< END STEP 4.11 <<<<< copy up to the line above
+You should see:    wrote src/assistant/db.py
+
+--- STEP 4.12: src/assistant/settings.py - CHANGED in M6 (replaces the old file), 349 lines. adds the Mistral key, embedding model and the rag_* settings
+#>>>>> BEGIN STEP 4.12 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/settings.py' @'
+"""Settings from several sources, validated, with live reload of the settings that allow it.
+
+Precedence, lowest to highest: defaults < config.toml < .env < environment variables < --set.
+Secrets (api_token and the LLM keys) are accepted only from .env or the environment.
+The Claude key may be ASSISTANT_ANTHROPIC_API_KEY, the usual ANTHROPIC_API_KEY, or ASSISTANT_LLM_API_KEY (M1).
+"""
+
+from __future__ import annotations
+
+import difflib
+import logging
+import os
+import re
+import threading
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, fields, replace
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+log = logging.getLogger(__name__)
+
+PREFIX = "ASSISTANT_"
+RESTART = frozenset({"host", "port", "data_dir"})  # bound at start-up: a change needs a restart
+SECRETS = frozenset({"api_token", "llm_api_key", "anthropic_api_key", "openai_api_key", "mistral_api_key"})
+PLAIN_KEYS = {
+    "ANTHROPIC_API_KEY": "anthropic_api_key",
+    "OPENAI_API_KEY": "openai_api_key",
+    "MISTRAL_API_KEY": "mistral_api_key",
+}  # the usual provider names
+# M5: kinds of model-call failure, used by llm_retry_on and llm_fallback_on (see docs/llm-rules.md)
+FAILURES = (
+    "timeout",
+    "rate_limit",
+    "overloaded",
+    "server_error",
+    "connection",
+    "bad_output",
+    "auth",
+    "credit",
+    "not_found",
+    "bad_request",
+)
+LISTS = {"llm_retry_on", "llm_fallback_on", "llm_fallbacks", "rag_exclude"}
+LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
+WHOLE_NUMBERS = {
+    "port": (1, 65535),
+    "trash_days": (1, 3650),
+    "history_days": (1, 36500),
+    "rate_limit_per_minute": (1, 100_000),
+    "max_request_bytes": (1024, 100 * 1024 * 1024),
+    "max_background_jobs": (1, 16),
+    "job_max_attempts": (1, 20),
+    "job_retry_seconds": (1, 3600),
+    "max_upload_bytes": (1024, 10 * 1024**3),
+    "llm_timeout_seconds": (1, 600),
+    "llm_retries": (0, 10),
+    "llm_retry_wait_seconds": (0, 300),
+    "llm_max_tokens": (16, 64000),
+    "llm_history_tokens": (200, 200_000),
+    "llm_max_steps": (1, 50),
+    "rag_chunk_chars": (200, 8000),
+    "rag_overlap_chars": (0, 2000),
+    "rag_top_k": (1, 50),
+    "rag_min_similarity": (0, 100),
+    "rag_max_file_mb": (1, 1024),
+}
+
+
+class SettingsError(ValueError):
+    """One or more settings are wrong; the message names each one and where it came from."""
+
+
+@dataclass(frozen=True)
+class Secret:
+    """A secret value that never appears in repr, str or logs."""
+
+    value: str = field(default="", repr=False)
+
+    def __repr__(self) -> str:
+        return "'********'" if self.value else "''"
+
+    __str__ = __repr__
+
+
+@dataclass(frozen=True)
+class Settings:
+    data_dir: Path
+    host: str = "0.0.0.0"  # same as the baseline, so the Docker/CI health check keeps working
+    port: int = 8080
+    log_level: str = "INFO"
+    timezone: str = "UTC"
+    api_token: Secret = Secret()
+    llm_api_key: Secret = Secret()
+    trash_days: int = 30  # deleted records stay restorable this long (M2 retention)
+    history_days: int = 365  # old versions are kept this long (the newest 10 always stay)
+    workspaces: tuple[Path, ...] = ()  # the ONLY folders file operations may touch (M3); none = no file access
+    rate_limit_per_minute: int = 600  # API requests allowed per minute; more get 429 Too Many Requests
+    max_request_bytes: int = 1_048_576  # larger request bodies get 413 Payload Too Large
+    hook_command: str = ""  # run after tasks/events change; the change arrives as JSON on stdin
+    max_background_jobs: int = 2  # background jobs running at once (M4 work limiter); requests are never queued
+    job_max_attempts: int = 5  # tries before a failing job is marked dead (kept, visible, retryable by hand)
+    job_retry_seconds: int = 10  # first retry wait; doubles each time (10 s, 20 s, 40 s, ... at most 1 hour)
+    max_upload_bytes: int = 200 * 1024 * 1024  # largest file accepted by a resumable upload
+    # M5 - LLM gateway. Keys: .env or environment only. Everything below changes while running.
+    anthropic_api_key: Secret = Secret()  # Claude; when empty, llm_api_key is used for Claude
+    openai_api_key: Secret = Secret()  # only used if the langchain-openai package is installed
+    llm_timeout_seconds: int = 60  # one model call taking longer counts as a "timeout" failure
+    llm_retries: int = 2  # extra tries on the same model for the failures in llm_retry_on
+    llm_retry_wait_seconds: int = 2  # wait before the first retry; doubles each time
+    llm_retry_on: tuple[str, ...] = ("timeout", "rate_limit", "overloaded", "server_error", "connection", "bad_output")
+    llm_fallback_on: tuple[str, ...] = FAILURES[:-1]  # then move on to the next model (bad_request: stop at once)
+    llm_fallbacks: tuple[str, ...] = ("claude-sonnet-5-5",)  # tried in this order after the chosen model
+    llm_max_tokens: int = 1024  # longest answer of one model call
+    llm_history_tokens: int = 4000  # how much of a conversation is sent each turn (saved preferences always are)
+    llm_max_steps: int = 8  # most model calls (and tool uses) in one assistant turn
+    # M6 - knowledge (RAG). The Mistral key: .env or environment only (MISTRAL_API_KEY).
+    mistral_api_key: Secret = Secret()  # for meaning-based search; without it search is keyword-only
+    embedding_model: str = "mistral-embed"  # changing it means POST /v1/knowledge/rebuild
+    rag_chunk_chars: int = 1200  # size of one indexed passage
+    rag_overlap_chars: int = 150  # passages overlap so a sentence is never cut off from its context
+    rag_top_k: int = 6  # passages returned by a search
+    rag_min_similarity: int = 72  # percent; meaning matches below it are not evidence
+    rag_exclude: tuple[str, ...] = ()  # never indexed or shown, e.g. ['Accountant/*', '*.tmp']
+    rag_max_file_mb: int = 50  # bigger files are skipped
+
+
+NAMES = [f.name for f in fields(Settings)]
+
+
+def default_locations(env: Mapping[str, str]) -> tuple[Path, Path, Path]:
+    """Return (config file, .env file, data folder) before any setting is applied."""
+    if os.name == "nt":
+        base = Path(env.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "LocalAssistant"
+        config, data = base / "config.toml", base / "data"
+    else:
+        config = Path.home() / ".config" / "local-assistant" / "config.toml"
+        data = Path.home() / ".local" / "share" / "local-assistant"
+    config = Path(env.get(PREFIX + "CONFIG_FILE") or config)
+    return config, Path(env.get(PREFIX + "ENV_FILE") or ".env"), data
+
+
+def _read_toml(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        return {}
+    try:
+        return tomllib.loads(path.read_text(encoding="utf-8-sig"))
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise SettingsError(f"{path} is not valid TOML: {exc}") from exc
+
+
+def _read_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.removeprefix("export ").partition("=")
+        if not sep:
+            raise SettingsError(f"{path} line {number}: expected NAME=value")
+        values[key.strip()] = value.strip().strip("'\"")
+    return values
+
+
+def _from_env(env: Mapping[str, str], source: str) -> dict[str, tuple[object, str]]:
+    raw: dict[str, tuple[object, str]] = {}
+    if "PORT" in env:  # the baseline's variable; ASSISTANT_PORT wins when both are set
+        raw["port"] = (env["PORT"], source)
+    for plain, name in PLAIN_KEYS.items():  # ANTHROPIC_API_KEY etc.; the ASSISTANT_ name wins when both are set
+        if env.get(plain):
+            raw[name] = (env[plain], source)
+    for key, value in env.items():
+        if key.startswith(PREFIX) and key not in (PREFIX + "CONFIG_FILE", PREFIX + "ENV_FILE"):
+            raw[key[len(PREFIX) :].lower()] = (value, source)
+    return raw
+
+
+def _workspaces(value: object) -> tuple[Path, ...]:
+    """A list (config.toml) or text with ; between folders (environment, .env, --set)."""
+    items = value.split(";") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list of folders, e.g. workspaces = ['C:\\Users\\me\\Work']")
+    folders = []
+    for item in (i.strip() for i in items if i.strip()):
+        path = Path(item).expanduser()
+        if not path.is_absolute() or not path.is_dir():
+            raise ValueError(f"{item!r} must be an existing folder given with its full path")
+        folders.append(path.resolve())
+    names = [f.name.lower() for f in folders]
+    if len(set(names)) != len(names):
+        raise ValueError("two workspace folders have the same name; each folder name must be unique")
+    return tuple(folders)
+
+
+def _list(name: str, value: object) -> tuple[str, ...]:
+    """A list (config.toml) or text with commas (environment, .env, --set); empty text = empty list."""
+    items = value.split(",") if isinstance(value, str) else value
+    if not isinstance(items, list | tuple) or not all(isinstance(i, str) for i in items):
+        raise ValueError("must be a list, e.g. timeout,rate_limit")
+    found = tuple(i.strip() for i in items if i.strip())
+    if name == "rag_exclude":
+        wrong = [i for i in found if ".." in i]
+    elif name == "llm_fallbacks":
+        wrong = [i for i in found if not re.fullmatch(r"[A-Za-z0-9._:/-]+", i)]
+    else:
+        wrong = [i for i in found if i not in FAILURES]
+    if wrong:
+        allowed = {"llm_fallbacks": "model names", "rag_exclude": "patterns inside a workspace, without .."}.get(
+            name, ", ".join(FAILURES)
+        )
+        raise ValueError(f"unknown {', '.join(wrong)}; use {allowed}")
+    return found
+
+
+def _convert(name: str, value: object) -> object:
+    if name in WHOLE_NUMBERS:
+        low, high = WHOLE_NUMBERS[name]
+        try:
+            number = int(str(value))
+        except ValueError:
+            number = low - 1
+        if isinstance(value, bool) or not low <= number <= high:
+            raise ValueError(f"must be a whole number from {low} to {high}")
+        return number
+    if name == "workspaces":
+        return _workspaces(value)
+    if name in LISTS:
+        return _list(name, value)
+    if not isinstance(value, str):
+        raise ValueError("must be text")
+    if name == "hook_command":
+        return value.strip()
+    if name in SECRETS:
+        return Secret(value)
+    if name == "log_level":
+        if value.upper() not in LEVELS:
+            raise ValueError(f"must be one of {', '.join(LEVELS)}")
+        return value.upper()
+    if name == "timezone":
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError):
+            raise ValueError("unknown time zone, for example Asia/Kolkata") from None
+        return value
+    if name == "data_dir":
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            raise ValueError("must be an absolute path, for example D:\\AssistantData")
+        if not Path(path.anchor).exists():
+            raise ValueError(f"drive {path.anchor} is not available (is the external drive connected?)")
+        return path
+    if not value:
+        raise ValueError("must not be empty")
+    return value
+
+
+def load(overrides: Sequence[str] = ()) -> tuple[Settings, dict[str, str]]:
+    """Read every source and return (settings, where each value came from)."""
+    env = dict(os.environ)
+    config_file, env_file, data_dir = default_locations(env)
+    raw = {key: (value, f"config file {config_file}") for key, value in _read_toml(config_file).items()}
+    raw |= _from_env(_read_dotenv(env_file), f".env file {env_file}")
+    raw |= _from_env(env, "environment")
+    for item in overrides:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise SettingsError(f"--set {item!r}: expected NAME=VALUE")
+        raw[key.strip()] = (value.strip(), "--set")
+
+    values: dict[str, object] = {"data_dir": data_dir}
+    sources = dict.fromkeys(NAMES, "default")
+    problems = []
+    for name, (value, source) in raw.items():
+        if name not in NAMES:
+            hint = difflib.get_close_matches(name, NAMES, n=1)
+            problems.append(f"unknown setting '{name}' ({source})" + (f" - did you mean '{hint[0]}'?" if hint else ""))
+        elif name in SECRETS and not source.startswith((".env", "environment")):
+            problems.append(f"'{name}' is a secret: put it in .env or an environment variable, not in {source}")
+        else:
+            try:
+                values[name] = _convert(name, value)
+                sources[name] = source
+            except ValueError as exc:
+                shown = "'********'" if name in SECRETS else repr(value)
+                problems.append(f"'{name}' = {shown} ({source}): {exc}")
+    if problems:
+        raise SettingsError("invalid settings:\n  - " + "\n  - ".join(problems))
+    return Settings(**values), sources
+
+
+class SettingsManager:
+    """Holds the current settings and re-reads them when config.toml or .env changes."""
+
+    def __init__(self, overrides: Sequence[str] = ()) -> None:
+        self._overrides = tuple(overrides)
+        self.settings, self.sources = load(self._overrides)
+        self.files = default_locations(os.environ)[:2]
+        self._listeners: list[Callable[[Settings], None]] = []
+        self._stamp = self._file_stamp()
+        self._stop = threading.Event()
+
+    def subscribe(self, listener: Callable[[Settings], None]) -> None:
+        self._listeners.append(listener)
+
+    def reload(self) -> set[str]:
+        """Apply changed live settings now; report the ones that need a restart. Returns names applied."""
+        try:
+            new, sources = load(self._overrides)
+        except SettingsError as exc:
+            log.error("settings change rejected, still using the previous settings: %s", exc)
+            return set()
+        changed = {n for n in NAMES if getattr(new, n) != getattr(self.settings, n)}
+        if changed & RESTART:
+            log.warning("restart needed to apply: %s (still using the old value)", ", ".join(sorted(changed & RESTART)))
+        live = changed - RESTART
+        if live:
+            self.settings = replace(new, **{n: getattr(self.settings, n) for n in RESTART})
+            self.sources.update({n: sources[n] for n in live})
+            log.info("settings applied without restart: %s", ", ".join(sorted(live)))
+            for listener in self._listeners:
+                listener(self.settings)
+        return live
+
+    def _file_stamp(self) -> tuple[object, ...]:
+        stamps: list[object] = []
+        for path in self.files:
+            try:
+                st = path.stat()
+                stamps.append((st.st_mtime_ns, st.st_size))
+            except OSError:
+                stamps.append(None)
+        return tuple(stamps)
+
+    def watch(self, interval: float = 1.0) -> None:
+        """Poll the two files in a background thread and reload when either changes."""
+
+        def loop() -> None:
+            while not self._stop.wait(interval):
+                stamp = self._file_stamp()
+                if stamp != self._stamp:
+                    self._stamp = stamp
+                    self.reload()
+
+        threading.Thread(target=loop, name="settings-watch", daemon=True).start()
+
+    def stop(self) -> None:
+        self._stop.set()
+'@
+#<<<<< END STEP 4.12 <<<<< copy up to the line above
+You should see:    wrote src/assistant/settings.py
+
+--- STEP 4.13: tests/kb_files.py - NEW, 77 lines. Hannah's research folder in many formats, for the tests
+#>>>>> BEGIN STEP 4.13 >>>>> copy from the line below
+Write-ProjectFile 'tests/kb_files.py' @'
+"""Hannah's research folder for the M6 tests: several formats, versions, a copy, a scan, a table with blank rows
+and a mislabelled column, and her accountant's folder next to it (which must stay out)."""
+
+import io
+import zipfile
+from pathlib import Path
+
+
+def pdf(text: str | None) -> bytes:
+    """A one-page PDF; text=None gives a page with no text layer (like a scan)."""
+    stream = f"BT /F1 12 Tf 72 712 Td ({text}) Tj ET" if text else ""
+    objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        "/Resources << /Font << /F1 5 0 R >> >> >>",
+        f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out, offsets = b"%PDF-1.4\n", []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{body}\nendobj\n".encode()
+    start = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
+    return out + f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF\n".encode()
+
+
+def docx(paragraphs: list[str]) -> bytes:
+    ns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+    body = "".join(f"<w:p><w:r><w:t>{p}</w:t></w:r></w:p>" for p in paragraphs)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("word/document.xml", f"<w:document {ns}><w:body>{body}</w:body></w:document>")
+    return buf.getvalue()
+
+
+def xlsx(rows: list[list[object]]) -> bytes:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    for r in rows:
+        wb.active.append(r)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def make_research(base: Path) -> Path:
+    research, accountant = base / "Research", base / "Accountant"
+    (research / "drafts").mkdir(parents=True)
+    accountant.mkdir()
+    (accountant / "tax-2025.txt").write_text("Tax refund due: 9000 rupees. Accountant: Mr Rao.")
+    files = {
+        "charter-v1.md": "# Project Alpha charter\nBudget: 50,000 USD\nLead: Hannah Weber\nStart date: 2025-01-10\n",
+        "charter-v2 final.md": "# Project Alpha charter\nBudget: 65,000 USD\nLead: Hannah Weber with Ravi Mehta\n"
+        "Start date: 2025-02-01\n",
+        "leave-policy-2025.txt": "Leave policy.\nAnnual leave: 20 days per year.\nSick leave: 10 days.",
+        "leave-policy-2026.txt": "Leave policy.\nAnnual leave: 24 days per year.\nSick leave: 10 days.",
+        "leave-policy-2026-copy.txt": "Leave policy.\nAnnual leave: 24 days per year.\nSick leave: 10 days.",
+        "drafts/notes.json": '{"topic": "soil samples", "site": "Pune field station", "samples": 42}',
+        "drafts/page.html": "<html><body><h1>Field trip</h1><p>We visited the Pune field station in March 2025."
+        "</p></body></html>",
+        "sales.csv": 'Region,Amount,Date\nNorth,1200,2025-01-05\n,,\nSouth,800,2025-01-06\nNorth,"1,000",2025-02-01\n'
+        "West,n/a,2025-02-03\n",
+    }
+    for rel, text in files.items():
+        (research / rel).write_text(text, encoding="utf-8")
+    (research / "grant.pdf").write_bytes(pdf("Grant deadline: 2025-03-15 for the soil project"))
+    (research / "chapter-scan.pdf").write_bytes(pdf(None))
+    (research / "methods.docx").write_bytes(docx(["Methods", "Ravi Mehta ran the soil tests in April 2025."]))
+    (research / "budget.xlsx").write_bytes(
+        xlsx([["Item", "Cost", "Date"], ["Microscope", 1500, "Jan"], [None, None, None], ["Travel", 400, "Feb"]])
+    )
+    (research / "photo.png").write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(40))
+    return research
+'@
+#<<<<< END STEP 4.13 <<<<< copy up to the line above
+You should see:    wrote tests/kb_files.py
+
+--- STEP 4.14: tests/test_api_knowledge.py - NEW, 215 lines. the M6 routes and the documents, research and tables assistants, in-process
+#>>>>> BEGIN STEP 4.14 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_api_knowledge.py' @'
+"""M6 routes and assistants in-process (no network, no live model): indexing as a job, search, sources, boundary."""
+
+import json
+import time
+
+import pytest
+from fastapi.testclient import TestClient
+from kb_files import make_research
+from langchain_core.messages import ToolMessage
+from llm_fakes import Fakes, WordVectors, embedding_provider, reply
+
+from assistant import api
+from assistant.assistants import attach
+from assistant.feed import Feed
+from assistant.jobs import JobSystem
+from assistant.knowledge import attach as attach_knowledge
+from assistant.services import Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+from assistant.uploads import Uploads
+
+TOKEN = "test-token-123"
+H = {"Authorization": f"Bearer {TOKEN}"}
+
+
+class FakeHooks:
+    def emit(self, event, record):
+        return None
+
+
+@pytest.fixture
+def ctx(tmp_path):
+    research = make_research(tmp_path)
+    family = tmp_path / "Family"
+    family.mkdir()
+    (family / "holiday.txt").write_text("Family holiday budget: 3000 USD. Trip to Goa in May.")
+    s = Settings(
+        data_dir=tmp_path / "data",
+        api_token=Secret(TOKEN),
+        anthropic_api_key=Secret("sk-ant-test-123456"),
+        mistral_api_key=Secret("mk-test-123456789"),
+        workspaces=(research, family),
+        rate_limit_per_minute=10_000,
+        llm_retry_wait_seconds=0,
+    )
+    s.data_dir.mkdir()
+    store = Store.open(s.data_dir)
+    jobs = JobSystem(s.data_dir, lambda: s, FakeHooks(), Feed())
+    Uploads(jobs)
+    chat = Fakes()
+    attach(jobs, providers={"anthropic": chat.provider(), "mistral": embedding_provider(WordVectors())})
+    attach_knowledge(jobs)
+    jobs.start()
+    client = TestClient(
+        api.create_app(Services(store, lambda: s, FakeHooks()), lambda: s, jobs), raise_server_exceptions=False
+    )
+    yield client, jobs, chat, research
+    jobs.stop(2)
+    jobs.store.close()
+    store.close()
+
+
+def finish(c, response):
+    assert response.status_code == 202, response.text
+    job_id, end = response.json()["job_id"], time.monotonic() + 30
+    while time.monotonic() < end:
+        job = c.get(f"/v1/jobs/{job_id}", headers=H).json()
+        if job["status"] in ("done", "dead", "cancelled"):
+            return job
+        time.sleep(0.05)
+    raise AssertionError("job did not finish")
+
+
+def says(chat, *items):
+    chat.model("claude-haiku-5-5").script = list(items)
+
+
+def index_all(c):
+    for ws in ("Research", "Family"):
+        assert finish(c, c.post("/v1/knowledge/index", json={"workspace": ws}, headers=H))["status"] == "done"
+
+
+def test_indexing_runs_as_a_job_and_the_index_state_can_be_seen(ctx):
+    c, _, _, _ = ctx
+    assert c.post("/v1/knowledge/index", json={"workspace": "Accountant"}, headers=H).status_code == 403
+    job = finish(c, c.post("/v1/knowledge/index", json={"workspace": "Research"}, headers=H))
+    assert job["kind"] == "knowledge" and job["result"]["new"] == 10 and job["progress"] == 1
+    st = c.get("/v1/knowledge/status", headers=H).json()
+    assert st["ok"] and st["passages"] == st["vectors"] > 0 and st["embedding_model"] == "mistral-embed"
+    docs = c.get("/v1/knowledge/documents?workspace=Research", headers=H).json()
+    assert {d["status"] for d in docs} == {"indexed", "duplicate", "no_text"}
+    assert finish(c, c.post("/v1/knowledge/repair", json={}, headers=H))["result"]["status"]["ok"]
+
+
+def test_search_shows_sources_conflicts_and_keeps_to_the_workspaces(ctx):
+    c, _, _, _ = ctx
+    index_all(c)
+    r = c.post("/v1/knowledge/search", json={"query": "annual leave days"}, headers=H).json()
+    assert r["passages"][0]["document"] == "leave-policy-2026.txt" and r["passages"][0]["why"]
+    assert r["conflicts"][0]["about"] == "annual leave"
+    only = c.post("/v1/knowledge/search", json={"query": "budget", "workspaces": ["Research"]}, headers=H).json()
+    assert {p["workspace"] for p in only["passages"]} == {"Research"}
+    assert {x["about"] for x in c.get("/v1/knowledge/conflicts", headers=H).json()} >= {"annual leave", "budget"}
+
+
+def test_quality_score_from_a_question_file_in_the_workspace(ctx):
+    c, _, _, research = ctx
+    index_all(c)
+    (research / "questions.json").write_text(
+        json.dumps(
+            [
+                {"question": "When is the grant deadline?", "expect": ["grant.pdf"]},
+                {"question": "What is the tallest mountain on Mars?", "expect": []},
+            ]
+        )
+    )
+    r = c.post("/v1/knowledge/eval", json={"workspace": "Research", "path": "questions.json"}, headers=H).json()
+    assert r["score"] == 100.0 and r["questions"] == 2
+    again = c.post("/v1/knowledge/eval", json={"workspace": "Research", "path": "questions.json"}, headers=H).json()
+    assert again["compared_with"]["verdict"] == "the same" and len(c.get("/v1/knowledge/evals", headers=H).json()) == 2
+    bad = c.post("/v1/knowledge/eval", json={"workspace": "Research", "path": "../../outside.json"}, headers=H)
+    assert bad.status_code == 403
+
+
+def test_documents_assistant_answers_with_sources_and_says_when_the_documents_do_not_know(ctx):
+    c, _, chat, _ = ctx
+    index_all(c)
+    says(
+        chat,
+        reply(tool_calls=[("search_documents", {"question": "grant deadline"})]),
+        reply("The grant deadline is 15 March 2025 [grant.pdf #1]."),
+    )
+    r = c.post("/v1/chat", json={"assistant": "documents", "message": "When is the grant due?"}, headers=H).json()
+    assert r["reply"].endswith("[grant.pdf #1].") and r["sources"][0]["document"] == "grant.pdf"
+    assert r["sources"][0]["cite"] == "grant.pdf #1" and r["sources"][0]["why"]
+    lines = c.get(f"/v1/conversations/{r['conversation_id']}/messages", headers=H).json()
+    assert lines[1]["sources"][0]["document"] == "grant.pdf"  # kept with the reply, readable later
+    says(
+        chat,
+        reply(tool_calls=[("search_documents", {"question": "tallest mountain on Mars"})]),
+        reply("Your documents do not say."),
+    )
+    r = c.post("/v1/chat", json={"assistant": "documents", "message": "Tallest mountain on Mars?"}, headers=H).json()
+    seen = chat.model("claude-haiku-5-5").seen[-1]
+    told = [m for m in seen if isinstance(m, ToolMessage)][0].content
+    assert told.startswith("NOTHING FOUND") and r["sources"] == []
+
+
+def test_an_assistant_never_draws_on_a_workspace_it_may_not_reach(ctx):
+    c, _, chat, _ = ctx
+    index_all(c)
+    assert c.put("/v1/assistants/documents", json={"workspaces": ["Research"]}, headers=H).json()["workspaces"] == [
+        "Research"
+    ]
+    assert c.put("/v1/assistants/documents", json={"workspaces": ["Nope"]}, headers=H).status_code == 422
+    says(chat, reply(tool_calls=[("search_documents", {"question": "holiday budget Goa"})]), reply("ok"))
+    r = c.post("/v1/chat", json={"assistant": "documents", "message": "What is the holiday budget?"}, headers=H).json()
+    assert all(src["workspace"] == "Research" for src in r["sources"])
+    assert "Goa" not in json.dumps(chat.model("claude-haiku-5-5").seen[-1][-1].content)
+
+
+def test_research_and_table_assistants_use_their_tools(ctx):
+    c, jobs, chat, _ = ctx
+    index_all(c)
+    jobs.knowledge.graph_add("Ravi Mehta", "ran", "soil tests", "2025-04", "doc:x", "Ravi Mehta ran the soil tests")
+    says(chat, reply(tool_calls=[("who_worked_with", {"name": "Ravi"})]), reply("Ravi ran the soil tests in 2025-04."))
+    r = c.post("/v1/chat", json={"assistant": "research", "message": "Who did Ravi work with?"}, headers=H).json()
+    assert r["tools_used"] == ["who_worked_with"] and "soil tests" in json.dumps(
+        [m.content for m in chat.model("claude-haiku-5-5").seen[-1] if isinstance(m, ToolMessage)]
+    )
+    says(
+        chat,
+        reply(
+            tool_calls=[
+                ("query_table", {"document": "sales.csv", "op": "sum", "column": "Amount", "group_by": "Region"})
+            ]
+        ),
+        reply("North sold 2200."),
+    )
+    r = c.post("/v1/chat", json={"assistant": "tables", "message": "Sales per region?"}, headers=H).json()
+    told = [m for m in chat.model("claude-haiku-5-5").seen[-1] if isinstance(m, ToolMessage)][0].content
+    assert json.loads(told)["result"]["North"] == 2200.0 and json.loads(told)["blank_rows_skipped"] == 1
+    names = [a["name"] for a in c.get("/v1/assistants", headers=H).json()]
+    assert names[-3:] == ["documents", "research", "tables"]
+
+
+def test_graph_is_built_as_a_job_and_answers_with_sources(ctx):
+    c, _, chat, _ = ctx
+    index_all(c)
+    facts = {
+        "facts": [
+            {
+                "person": "Hannah Weber",
+                "project": "Project Alpha",
+                "role": "lead",
+                "date": "2025-02-01",
+                "quote": "Lead: Hannah Weber with Ravi Mehta",
+            },
+            {
+                "person": "Ravi Mehta",
+                "project": "Project Alpha",
+                "role": "co-lead",
+                "date": "2025-02-01",
+                "quote": "Lead: Hannah Weber with Ravi Mehta",
+            },
+        ]
+    }
+    chat.model("claude-haiku-5-5").script = [
+        lambda msgs: reply(json.dumps(facts) if "Ravi Mehta\nStart" in msgs[-1].content else '{"facts": []}')
+    ] * 30
+    job = finish(c, c.post("/v1/knowledge/graph", headers=H))
+    assert job["result"]["facts_kept"] == 2
+    g = c.get("/v1/knowledge/graph?name=Hannah", headers=H).json()
+    (alpha,) = g["projects"]
+    assert sorted(alpha["people"]) == ["Hannah Weber", "Ravi Mehta"] and alpha["sources"] == ["charter-v2 final.md"]
+'@
+#<<<<< END STEP 4.14 <<<<< copy up to the line above
+You should see:    wrote tests/test_api_knowledge.py
+
+--- STEP 4.15: tests/test_knowledge.py - NEW, 272 lines. indexing, incremental and crash-safe, repair, search, boundary, conflicts, quality, tables, graph
+#>>>>> BEGIN STEP 4.15 >>>>> copy from the line below
+Write-ProjectFile 'tests/test_knowledge.py' @'
+"""Knowledge (M6) with stand-in embeddings and models: indexing, hybrid search, boundary, repair, quality, conflicts."""
+
+import json
+import os
+import shutil
+from dataclasses import replace
+
+import pytest
+from kb_files import make_research
+from llm_fakes import Fakes, WordVectors, embedding_provider, reply, timeout_error
+
+from assistant import knowledge, tables
+from assistant.gateway import Gateway
+from assistant.knowledge import Knowledge, contradictions, family
+from assistant.services import Invalid, Services
+from assistant.settings import Secret, Settings
+from assistant.store import Store
+
+
+class FakeHooks:
+    def emit(self, event, record):
+        return None
+
+
+@pytest.fixture
+def kb(tmp_path):
+    research = make_research(tmp_path)
+    box = {
+        "s": Settings(
+            data_dir=tmp_path / "data",
+            workspaces=(research,),
+            mistral_api_key=Secret("mk-test-123456789"),
+            anthropic_api_key=Secret("sk-ant-test-123456789"),
+            llm_retry_wait_seconds=0,
+        )
+    }
+    box["s"].data_dir.mkdir()
+    store = Store.open(box["s"].data_dir)
+    vec, chat = WordVectors(), Fakes()
+    g = Gateway(
+        store,
+        lambda: box["s"],
+        providers={"anthropic": chat.provider(), "mistral": embedding_provider(vec)},
+        sleep=lambda s: None,
+    )
+    k = Knowledge(Services(store, lambda: box["s"], FakeHooks()), g, lambda: box["s"])
+    yield k, box, vec, chat, research
+    store.close()
+
+
+def states(k):
+    return {d["path"]: d["status"] for d in k.documents(["Research"])}
+
+
+def test_a_folder_of_mixed_formats_is_indexed_and_the_folder_above_stays_out(kb):
+    k, _, _, _, _ = kb
+    done = k.index("Research")
+    assert done["new"] == 10 and done["duplicate"] == 1 and done["no_text"] == 2
+    s = states(k)
+    assert s["grant.pdf"] == s["methods.docx"] == s["budget.xlsx"] == s["drafts/page.html"] == "indexed"
+    assert s["chapter-scan.pdf"] == s["photo.png"] == "no_text" and s["leave-policy-2026-copy.txt"] == "duplicate"
+    assert not any("tax" in p for p in s)  # the accountant's folder one level up was never read
+    hit = k.search("When is the grant deadline?", ["Research"])["passages"][0]
+    assert hit["document"] == "grant.pdf" and "2025-03-15" in hit["text"]
+
+
+def test_only_what_changed_is_processed_and_moves_keep_their_passages(kb):
+    k, box, vec, _, research = kb
+    k.index("Research")
+    before = sum(vec.calls)
+    again = k.index("Research")
+    assert again["unchanged"] == 13 and sum(vec.calls) == before  # nothing embedded again
+    (research / "leave-policy-2025.txt").write_text("Leave policy.\nAnnual leave: 21 days per year.")
+    (research / "charter-v1.md").rename(research / "drafts" / "charter-old.md")
+    (research / "drafts" / "notes.json").unlink()
+    r = k.index("Research")
+    assert (r["changed"], r["moved"], r["removed"]) == (1, 1, 1) and sum(vec.calls) == before + 1
+    assert "drafts/charter-old.md" in states(k) and "charter-v1.md" not in states(k)
+    box["s"] = replace(box["s"], rag_exclude=("drafts/*",))  # "stay out of that folder"
+    k.index("Research")
+    assert not any(p.startswith("drafts/") for p in states(k))
+
+
+def test_a_crash_part_way_is_recovered(kb):
+    k, _, _, _, _ = kb
+
+    class Dies:
+        n = 0
+
+        def check(self):
+            self.n += 1
+            if self.n == 5:
+                raise SystemExit("the laptop died")
+
+        def progress(self, *a):
+            return None
+
+    with pytest.raises(SystemExit):
+        k.index("Research", Dies())
+    assert 0 < len(states(k)) < 13
+    col = k._vectors()  # a crash between writing vectors and saving their passages leaves stray vectors
+    col.upsert(ids=["left-by-crash"], embeddings=[[0.1] * 256], metadatas=[{"doc_id": "x", "workspace": "Research"}])
+    again = k.index("Research")
+    assert again["new"] > 0 and len(states(k)) == 13  # the next run simply finishes the job
+    assert again["stray_vectors_removed"] == 1
+    assert k.status()["ok"]
+
+
+def test_a_damaged_or_out_of_step_index_is_repaired(kb):
+    k, box, _, _, _ = kb
+    k.index("Research")
+    col = k._vectors()
+    some = col.get(include=[])["ids"][:2]
+    col.delete(ids=some)  # vectors lost
+    col.upsert(ids=["stray"], embeddings=[[0.1] * 256], metadatas=[{"doc_id": "x", "workspace": "Research"}])
+    problems = k.status()["problems"]
+    assert any("no vector" in p for p in problems) and any("belong to no passage" in p for p in problems)
+    fixed = k.repair()
+    assert fixed["vectors_added"] == 2 and fixed["orphans_removed"] == 1 and fixed["status"]["ok"]
+    path = box["s"].data_dir / "vectors"
+    knowledge._CLIENTS.pop(str(path))
+    from chromadb.api.client import SharedSystemClient
+
+    SharedSystemClient.clear_system_cache()  # as after a restart
+    shutil.rmtree(path)
+    path.mkdir()
+    (path / "chroma.sqlite3").write_bytes(b"this is not a database" * 100)  # the vector store is damaged
+    assert k.status()["vectors"] == 0  # opened again empty; the damaged one was kept aside
+    assert any(p.name.startswith("vectors-damaged-") for p in box["s"].data_dir.iterdir())
+    assert k.repair()["status"]["ok"] and k.search("grant deadline", ["Research"])["passages"]
+    assert k.repair(rebuild=True)["rebuilt"]
+
+
+def test_search_combines_keyword_and_meaning_and_explains_the_ranking(kb):
+    k, box, _, _, _ = kb
+    k.index("Research")
+    r = k.search("What is the budget of project Alpha?", ["Research"])
+    first, second = r["passages"][:2]
+    assert first["document"] == "charter-v2 final.md" and second["document"] == "charter-v1.md"  # newest version first
+    assert "keyword rank" in first["why"] and "meaning rank" in first["why"] and "newest of 2 versions" in first["why"]
+    assert "fused" in r["ranking"]
+    box["s"] = replace(box["s"], rag_min_similarity=20)
+    only_meaning = k.search("budgets", ["Research"])["passages"]  # "budgets" is not a word in any file
+    assert only_meaning and all(p["why"].startswith("no keyword match; meaning rank") for p in only_meaning)
+    assert only_meaning[0]["document"] == "charter-v2 final.md"  # re-ranked: the newest version comes first
+
+
+def test_nothing_found_is_said_plainly(kb):
+    k, _, _, _, _ = kb
+    k.index("Research")
+    r = k.search("Who won the football world cup in 1998?", ["Research"])
+    assert r["passages"] == [] and not r["answer_possible"] and "nothing in the documents" in r["note"]
+
+
+def test_retrieval_keeps_to_the_workspaces_an_assistant_may_reach(kb, tmp_path):
+    k, box, _, _, research = kb
+    family_ws = tmp_path / "Family"
+    family_ws.mkdir()
+    (family_ws / "budget.txt").write_text("Family holiday budget: 3000 USD")
+    box["s"] = replace(box["s"], workspaces=(research, family_ws))
+    k.index("Research")
+    k.index("Family")
+    assert {p["workspace"] for p in k.search("budget", ["Research", "Family"])["passages"]} == {"Research", "Family"}
+    assert {p["workspace"] for p in k.search("budget", ["Research"])["passages"]} == {"Research"}
+    box["s"] = replace(box["s"], workspaces=(research,))  # the user removes Family from the workspaces setting
+    assert k.reach() == ["Research"] and all(
+        p["workspace"] == "Research" for p in k.search("budget", k.reach())["passages"]
+    )
+    assert any("never shown: Family" in p for p in k.status()["problems"])
+    if os.name != "nt":  # a link pointing outside the workspace is refused (Windows needs admin rights for links)
+        (research / "sneaky.txt").symlink_to(tmp_path / "Accountant" / "tax-2025.txt")
+        k.index("Research")
+        assert states(k)["sneaky.txt"] == "skipped"
+        assert not k.search("tax refund", ["Research"])["passages"]
+
+
+def test_contradictions_are_surfaced_not_resolved(kb):
+    k, _, _, _, _ = kb
+    k.index("Research")
+    r = k.search("How many days of annual leave do we get?", ["Research"])  # filler words do not count
+    (c,) = [c for c in r["conflicts"] if c["about"] == "annual leave"]
+    assert {v["value"] for v in c["values"]} == {"20 days per year", "24 days per year"}
+    assert c["note"].startswith("different versions of the same document")
+    assert {c["about"] for c in k.all_conflicts(["Research"])} >= {"annual leave", "budget", "start date"}
+    memory = contradictions(
+        [
+            {"source": "chat 3 May", "text": "Daily standup: 9:30"},  # reused for memory (M7)
+            {"source": "note", "text": "Daily standup: 10:00"},
+        ]
+    )
+    assert memory[0]["note"] == "different documents disagree"
+    assert family("Report v2 (final).docx") == family("report-v1.docx") == "report"
+
+
+def test_quality_score_is_tracked_and_compared(kb):
+    k, box, _, _, _ = kb
+    k.index("Research")
+    questions = [
+        {"question": "What is the grant deadline?", "expect": ["grant.pdf"]},
+        {"question": "Who ran the soil tests?", "expect": ["methods.docx"]},
+        {"question": "What is the budget of project Alpha?", "expect": ["charter-v2"]},
+        {"question": "What is the capital of Peru?", "expect": []},
+    ]
+    first = k.evaluate(questions, ["Research"], "first run")
+    assert first["score"] == 100.0 and "compared_with" not in first
+    box["s"] = replace(box["s"], rag_top_k=1, rag_min_similarity=0)  # a change that should hurt
+    second = k.evaluate(questions, ["Research"], "top_k 1, no similarity floor")
+    assert second["score"] < 100 and second["compared_with"]["verdict"] == "worse"
+    assert second["compared_with"]["now_wrong"] and len(k.evals()) == 2
+    with pytest.raises(Invalid):
+        k.evaluate([{"q": "x"}], ["Research"])
+
+
+def test_tables_are_described_and_calculated_not_guessed(kb):
+    k, _, _, _, research = kb
+    path = research / "sales.csv"
+    d = tables.describe(path, path.read_bytes())
+    assert d["rows"] == 4 and d["blank_rows_skipped"] == 1
+    amount = [c for c in d["columns"] if c["name"] == "Amount"][0]
+    assert amount["type"] == "number"
+    q = tables.query(path, path.read_bytes(), "sum", "Amount", group_by="Region")
+    assert q["result"] == {"North": 2200.0, "South": 800.0, "West": None} and q["values_not_numbers"] == [
+        "row 6: 'n/a'"
+    ]
+    xl = research / "budget.xlsx"
+    cols = {c["name"]: c for c in tables.describe(xl, xl.read_bytes())["columns"]}
+    assert "mislabelled" in cols["Date"]["warning"]  # a "Date" column holding month names
+
+
+def test_graph_keeps_only_facts_the_document_states(kb):
+    k, _, _, chat, _ = kb
+    k.index("Research")
+    facts = {
+        "facts": [
+            {
+                "person": "Ravi Mehta",
+                "project": "soil tests",
+                "role": "ran",
+                "date": "2025-04",
+                "quote": "Ravi Mehta ran the soil tests in April 2025",
+            },
+            {
+                "person": "Ravi Mehta",
+                "project": "Mars mission",
+                "role": "led",
+                "date": "2030",
+                "quote": "Ravi led the Mars mission",
+            },
+        ]
+    }
+    chat.model("claude-haiku-5-5").script = [
+        lambda msgs: reply(json.dumps(facts) if "Ravi Mehta ran" in msgs[-1].content else '{"facts": []}')
+    ] * 20
+    r = k.extract_graph(["Research"])
+    assert r["facts_kept"] == 1 and r["facts_dropped_without_quote"] == 1
+    g = k.graph("Ravi", ["Research"])
+    assert g["facts"][0]["source"] == "methods.docx" and g["projects"][0]["dates"] == ["2025-04"]
+    assert k.extract_graph(["Research"])["documents"] == 0  # only new or changed documents are read again
+
+
+def test_without_a_mistral_key_search_is_keyword_only_and_repair_adds_vectors_later(kb):
+    k, box, vec, _, _ = kb
+    box["s"] = replace(box["s"], mistral_api_key=Secret())
+    r = k.index("Research")
+    assert "keyword search only for now" in r["notes"][0]
+    s = k.search("grant deadline", ["Research"])
+    assert s["mode"].startswith("keyword only") and s["passages"][0]["document"] == "grant.pdf"
+    box["s"] = replace(box["s"], mistral_api_key=Secret("mk-test-123456789"))
+    vec.fail_next = [timeout_error()]  # the first embedding call times out and is retried
+    assert k.repair()["vectors_added"] > 0 and k.status()["ok"]
+    rows = k.gateway.calls(limit=100)
+    assert {r["error_kind"] for r in rows if r["status"] == "error"} == {"timeout"} and any(r["cost"] > 0 for r in rows)
+'@
+#<<<<< END STEP 4.15 <<<<< copy up to the line above
+You should see:    wrote tests/test_knowledge.py
+
+--- STEP 9: end of part 3 of 4
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 3 OF 4 FINISHED - now run part 4 (M6-instructions-part4-of-4.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 3 OF 4 FINISHED - now run part 4 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M5 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M6-backup-<date> (Step 2).
+
+END OF FILE

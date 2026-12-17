@@ -1,0 +1,1992 @@
+==============================================================================
+M6-instructions-part1-of-4.txt
+M6 - knowledge and RAG - index a workspace folder (as a job), hybrid search with re-ranking, sources, access boundary, repair, quality score, contradictions, knowledge graph, document/research/table assistants  |  PART 1 OF 4
+==============================================================================
+Upgrades the project from M5 to M6. This part contains: Steps 0-9, 3 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M6-instructions-part1-of-4.txt.
+  2. In VS Code open the repository (on your milestone-6 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M6-instructions-part1-of-4.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3, then part 4. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 1: check that M5 is in place (this milestone builds on it)
+#>>>>> BEGIN STEP 1 >>>>> copy from the line below
+if (-not ((Test-Path (Join-Path $global:ProjectRoot 'src\assistant\gateway.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\assistants.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'src\assistant\api_llm.py')) -and (Test-Path (Join-Path $global:ProjectRoot 'tests\llm_fakes.py')))) { throw "M5 files are missing. Set up M5 first (or switch to its branch), then run this again." }
+Write-Host "M5 found - OK" -ForegroundColor Green
+#<<<<< END STEP 1 <<<<< copy up to the line above
+You should see: M5 found - OK (green)
+
+--- STEP 2: back up the 12 files this milestone replaces (to your temp folder)
+#>>>>> BEGIN STEP 2 >>>>> copy from the line below
+$dest = Join-Path $env:TEMP ('M6-backup-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+foreach ($f in @('README.md', 'docs/gap-log.md', 'requirements.txt', 'src/assistant/api.py', 'src/assistant/api_llm.py', 'src/assistant/app.py', 'src/assistant/assistants.py', 'src/assistant/db.py', 'src/assistant/gateway.py', 'src/assistant/jobs.py', 'src/assistant/settings.py', 'tests/llm_fakes.py')) { $from = Join-Path $global:ProjectRoot $f; if (Test-Path $from) { $to = Join-Path $dest $f; New-Item -ItemType Directory -Force (Split-Path -Parent $to) | Out-Null; Copy-Item $from $to } }
+Write-Host "Backed up to $dest"
+#<<<<< END STEP 2 <<<<< copy up to the line above
+You should see: Backed up to ...\AppData\Local\Temp\M6-backup-<date>
+
+--- STEP 3.1: requirements.txt - CHANGED in M6 (new pinned packages), 124 lines
+#>>>>> BEGIN STEP 3.1 >>>>> copy from the line below
+Write-ProjectFile 'requirements.txt' @'
+# Runtime dependencies, pinned exactly. tzdata = time-zone database (Windows has none built in).
+tzdata==2026.6
+# M3: local HTTP API. fastapi/uvicorn serve it; swagger-ui-bundle holds the docs page files locally.
+fastapi==0.168.1
+uvicorn==0.57.0
+swagger_ui_bundle==1.1.0
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+click==8.5.1
+h11==0.16.0
+idna==3.22
+Jinja2==3.1.6
+MarkupSafe==3.0.4
+opentelemetry-api==1.46.1
+pydantic==2.14.4
+pydantic_core==2.50.5
+starlette==1.10.0
+typing-inspection==0.4.5
+typing_extensions==4.16.0
+# M5: LLM gateway and assistants. LangChain (models, tools, messages), LangGraph (assistant loops),
+# langchain-anthropic + anthropic (Claude). LangSmith comes with langchain-core; its tracing is switched off.
+anthropic==2.21.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+distro==1.9.0
+docstring_parser==0.18.0
+httpcore2==2.18.1
+httpcore==1.0.9
+httpx2==2.18.1
+httpx==0.29.0
+jiter==0.19.0
+jsonpatch==1.49
+jsonpointer==3.12
+langchain-anthropic==1.9.1
+langchain-core==1.9.5
+langchain-protocol==0.0.22
+langgraph-checkpoint==4.4.0
+langgraph-prebuilt==1.1.3
+langgraph-sdk==0.4.17
+langgraph==1.3.3
+langsmith==0.17.0
+meteorjson==3.13.0
+ormsgpack==1.13.1
+packaging==26.4
+PyYAML==6.0.5
+requests-toolbelt==1.0.0
+requests==2.34.2
+sniffio==1.3.1
+tenacity==9.2.1
+truststore==0.10.5
+urllib3==2.8.1
+uuid_utils==0.20.0
+websockets==17.4
+xxhash==4.1.0
+zstandard==0.26.0
+# M6: knowledge (RAG). Chroma (local vector store), langchain-mistralai (Mistral embeddings),
+# langchain-text-splitters, pypdf (PDF), openpyxl (Excel) and what they need. tokenizers stays below 1.0:
+# langchain-mistralai still calls encode_batch, which tokenizers 1.0 removed. numpy 2.5 needs Python 3.12+.
+aiohappyeyeballs==2.7.1
+aiohttp-retry==2.9.1
+aiohttp==3.14.5
+aiosignal==1.4.0
+attrs==26.1.0
+bcrypt==5.1.0
+build==1.6.1
+chromadb==1.5.9
+durationpy==0.12
+et_xmlfile==2.0.0
+filelock==4.6.1
+flatbuffers==26.12.11
+frozenlist==1.8.0
+fsspec==2026.9.0
+googleapis-common-protos==1.76.0
+grpcio==1.86.1
+hf-xet==1.8.2
+httptools==0.9.0
+httpx-sse==0.4.3
+huggingface_hub==2.7.0
+importlib_resources==7.1.0
+jsonschema-specifications==2025.9.1
+jsonschema==4.26.0
+kubernetes==37.0.3
+langchain-mistralai==1.2.1
+langchain-text-splitters==1.2.0
+markdown-it-py==4.4.0
+mdurl==0.1.2
+mmh3==5.3.2
+multidict==7.3.0
+numpy==2.4.6; python_version < "3.12"
+numpy==2.5.5; python_version >= "3.12"
+oauthlib==4.0.1
+onnxruntime==1.32.0
+openpyxl==3.1.5
+opentelemetry-exporter-otlp-common==0.67b1
+opentelemetry-exporter-otlp-proto-common==1.46.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1
+opentelemetry-proto==1.46.1
+opentelemetry-sdk==1.46.1
+opentelemetry-semantic-conventions==0.67b1
+orjson==3.13.0
+overrides==7.7.0
+propcache==0.5.4
+protobuf==7.37.0
+pybase64==1.5.3
+pydantic-settings==2.16.4
+pypdf==7.4.0
+PyPika==0.51.1
+pyproject_hooks==1.3.3
+python-dateutil==4.0.0
+python-dotenv==1.2.4
+referencing==0.37.0
+requests-oauthlib==2.0.0
+rich==15.0.0
+rpds-py==2026.9.1
+shellingham==1.5.4
+tokenizers==0.23.3
+tqdm==4.70.2
+typer==0.29.3
+uvloop==0.24.0; sys_platform != "win32" and platform_python_implementation != "PyPy"
+watchfiles==1.3.0
+websocket-client==1.9.2
+yarl==1.25.1
+colorama==0.4.6; platform_system == "Windows"
+'@
+#<<<<< END STEP 3.1 <<<<< copy up to the line above
+You should see:    wrote requirements.txt
+
+--- STEP 3.2: make sure .venv exists and has the pinned packages (M6 adds Chroma, the Mistral client, a text splitter, pypdf and openpyxl (63 packages, about 76 MB; needs internet once))
+#>>>>> BEGIN STEP 3.2 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+if (-not (Test-Path '.venv\Scripts\python.exe')) {
+    $ErrorActionPreference = 'Continue'
+    if (Get-Command py -ErrorAction SilentlyContinue) { py -3.12 -m venv .venv 2>$null }
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { python -m venv .venv }
+    $ErrorActionPreference = 'Stop'
+    if (-not (Test-Path '.venv\Scripts\python.exe')) { throw "Could not create .venv. Install Python 3.12 (tick Add to PATH), reopen VS Code and run again." }
+}
+Invoke-Checked 'Installing / checking pinned packages' { .\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements-dev.txt }
+Invoke-Checked 'Checking packages fit together' { .\.venv\Scripts\python.exe -m pip check }
+#<<<<< END STEP 3.2 <<<<< copy up to the line above
+You should see: download and install lines for chromadb, onnxruntime, numpy, langchain-mistralai and the packages they need (needs internet; a few minutes), then No broken requirements found.
+
+--- STEP 3.5: create your .env if you do not have one (an existing .env is never touched)
+#>>>>> BEGIN STEP 3.5 >>>>> copy from the line below
+$envFile = Join-Path $global:ProjectRoot '.env'
+if (Test-Path $envFile) { Write-Host ".env already exists - left exactly as it is (your keys are kept)" -ForegroundColor Green } else {
+    [IO.File]::WriteAllText($envFile, @'
+# Your local settings and secrets. This file is ignored by git: it is never committed.
+# Secrets go here or in real environment variables - never in config.toml.
+ASSISTANT_API_TOKEN=
+ASSISTANT_LLM_API_KEY=
+# Optional examples:
+# ASSISTANT_LOG_LEVEL=DEBUG
+# ASSISTANT_DATA_DIR=D:\AssistantData
+'@ + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "created .env (empty key slots - fill them in later)" -ForegroundColor Green
+}
+#<<<<< END STEP 3.5 <<<<< copy up to the line above
+You should see: .env already exists - left exactly as it is   OR   created .env (empty key slots)
+
+--- STEP 4.01: docs/M6-plan.md - NEW, 29 lines. the one-page M6 plan: risks, assumptions, unknowns, done-when
+#>>>>> BEGIN STEP 4.01 >>>>> copy from the line below
+Write-ProjectFile 'docs/M6-plan.md' @'
+# M6 plan (written before coding)
+
+**Goal:** answer from the user's own documents, with sources, only inside the folders they allowed, and keep
+the index in step with the files on disk - kept small, so M7 can build on it (graph, contradictions, search).
+
+## Risks
+- An answer drawing on a folder the user excluded (the accountant's folder), even when it is correct.
+- Two versions of a document or a "-copy" file counted twice, or the old version winning.
+- Files edited, moved or deleted while indexing; the laptop dying part-way; a damaged vector store.
+- A plausible answer when the documents do not say, or one side of a disagreement silently chosen.
+- New packages (Chroma, Mistral) clashing with M5 pins, missing Windows builds, or sending data out
+  (Chroma telemetry, a tokenizer download from Hugging Face).
+
+## Assumptions
+- The documents live in a workspace folder (M3); excluded sub-folders are listed in rag_exclude.
+- Embeddings come from Mistral (mistral-embed, MISTRAL_API_KEY in .env); without a key search is keyword-only.
+- Scanned pages and pictures are not read (no OCR) and are reported as "no text".
+- A question set written by the user (question + the file that answers it, or none) measures quality.
+
+## Not clear from the brief (decided, see gap-log.md rows 45-54)
+- What counts as evidence, how versions and copies are told apart, what a contradiction is, how the
+  knowledge graph is kept "right, not just plausible" (only facts with a quote from the document).
+
+## Done when
+- Tests with stand-in embeddings and models (no network) cover indexing several formats, incremental and
+  crash-safe indexing, repair, hybrid search with explanations, the boundary, contradictions, the quality
+  score, tables, the graph and "not in the documents"; all M1-M5 tests still pass.
+- The real service with the real Mistral client and Chroma (against a local stand-in for the API) indexes,
+  survives being killed part-way and a damaged vector store, and answers with sources.
+'@
+#<<<<< END STEP 4.01 <<<<< copy up to the line above
+You should see:    wrote docs/M6-plan.md
+
+--- STEP 4.02: src/assistant/gateway.py - CHANGED in M6 (replaces the old file), 733 lines. adds the Mistral provider and embeddings (retried and recorded with cost)
+#>>>>> BEGIN STEP 4.02 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/gateway.py' @'
+"""LLM gateway (M5): the ONE way any model is called. Rules also in docs/llm-rules.md.
+
+- Keys come only from .env / environment variables (settings), are passed straight to the provider
+  client, and are masked everywhere else: logs, observability, stored inputs/outputs, errors, responses.
+- The model catalog (table llm_models) lists every model with its provider, prices per million tokens and
+  strength tier; models can be added, changed and disabled. One default model is used unless a request or
+  an assistant names another.
+- A model is checked before it becomes the default or is used by name: stopped if unknown, disabled, its
+  provider is not installed, no key is set, or the provider says the model does not exist; warned (and
+  asked to confirm) if it is notably stronger or more expensive than the current default.
+- Each call: the chosen model, then the models in llm_fallbacks, in that order (another provider too).
+  Failures are classified (timeout, rate_limit, ...); llm_retry_on decides which are retried on the same
+  model (llm_retries times, waiting llm_retry_wait_seconds, doubling), llm_fallback_on which move on to
+  the next model. When nothing is left: one clear "exhausted" error listing every try.
+- Every try (ok, failed or skipped) is stored with its input, output, tokens, cost, time and why that
+  model was used; /v1/llm/usage adds them up.
+"""
+
+import os
+
+# Nothing may leave the machine except the model calls themselves: LangSmith tracing stays off.
+os.environ["LANGSMITH_TRACING"] = "false"
+os.environ["LANGCHAIN_TRACING_V2"] = "false"
+
+import importlib.util  # noqa: E402
+import json  # noqa: E402
+import logging  # noqa: E402
+import time  # noqa: E402
+import uuid  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+from dataclasses import dataclass  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+from typing import Any  # noqa: E402
+
+from langchain_core.language_models.chat_models import BaseChatModel  # noqa: E402
+from langchain_core.messages import AIMessage, BaseMessage  # noqa: E402
+from langchain_core.outputs import ChatGeneration, ChatResult  # noqa: E402
+from langchain_core.utils.function_calling import convert_to_openai_tool  # noqa: E402
+from pydantic import ConfigDict  # noqa: E402
+
+from . import db  # noqa: E402
+from .observe import OBSERVER  # noqa: E402
+from .redact import add_secret, redact  # noqa: E402
+from .services import Conflict, Invalid, NotFound, ServiceError  # noqa: E402
+from .settings import Settings  # noqa: E402
+from .store import Store  # noqa: E402
+
+log = logging.getLogger(__name__)
+FIELDS = (
+    "provider",
+    "label",
+    "input_price",
+    "output_price",
+    "long_threshold",
+    "long_input_price",
+    "long_output_price",
+    "tier",
+    "enabled",
+    "notes",
+)
+
+
+class ConfirmNeeded(ServiceError):
+    status, code = 409, "confirm_needed"
+
+
+class ModelUnavailable(ServiceError):
+    status, code = 422, "model_unavailable"
+
+
+class CallFailed(ServiceError):
+    status, code = 502, "llm_failed"
+
+
+class Exhausted(ServiceError):
+    status, code = 503, "llm_exhausted"
+
+
+class Failure(Exception):
+    """A failure the gateway itself detects (for example an empty answer)."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+# ---------------------------------------------------------------------- providers
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    package: str  # the LangChain integration it needs
+    keys: tuple[str, ...]  # settings holding its key, first one set wins
+    make: Callable[[str, str, Settings], BaseChatModel]
+    exists: Callable[[str, str], bool | None] | None = None  # asks the provider (free); None = could not tell
+    embed: Callable[[str, str, Settings], Any] | None = None  # LangChain embeddings for meaning-based search (M6)
+
+
+def _anthropic(model: str, key: str, s: Settings) -> BaseChatModel:
+    from langchain_anthropic import ChatAnthropic
+
+    return ChatAnthropic(
+        model=model, api_key=key, max_tokens=s.llm_max_tokens, timeout=s.llm_timeout_seconds, max_retries=0
+    )  # retries are the gateway's job, so they are counted and recorded
+
+
+def _anthropic_exists(model: str, key: str) -> bool | None:
+    import anthropic
+
+    try:
+        anthropic.Anthropic(api_key=key, timeout=10, max_retries=0).models.retrieve(model)  # free, no tokens
+        return True
+    except anthropic.NotFoundError:
+        return False
+    except Exception:  # noqa: BLE001 - offline, key problem, ...: the check could not be done
+        return None
+
+
+def _openai(model: str, key: str, s: Settings) -> BaseChatModel:
+    from langchain_openai import ChatOpenAI  # optional: pip install langchain-openai
+
+    return ChatOpenAI(
+        model=model, api_key=key, max_tokens=s.llm_max_tokens, timeout=s.llm_timeout_seconds, max_retries=0
+    )
+
+
+def _mistral(model: str, key: str, s: Settings) -> BaseChatModel:
+    from langchain_mistralai import ChatMistralAI
+
+    return ChatMistralAI(
+        model=model, api_key=key, max_tokens=s.llm_max_tokens, timeout=s.llm_timeout_seconds, max_retries=0
+    )
+
+
+def _mistral_embed(model: str, key: str, s: Settings) -> Any:
+    from langchain_mistralai import MistralAIEmbeddings
+    from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+
+    # A local tokenizer that counts characters: batches stay under Mistral's limit, and nothing is downloaded
+    # (the default would fetch one from Hugging Face - only model calls may leave the machine).
+    counter = Tokenizer(models.WordLevel(vocab={"[UNK]": 0}, unk_token="[UNK]"))
+    counter.pre_tokenizer = pre_tokenizers.Split(Regex("."), behavior="isolated")
+    endpoint = os.environ.get("MISTRAL_BASE_URL", "https://api.mistral.ai/v1/")  # the same variable as Mistral chat
+    return MistralAIEmbeddings(
+        model=model, api_key=key, tokenizer=counter, max_retries=0, timeout=s.llm_timeout_seconds, endpoint=endpoint
+    )
+
+
+PROVIDERS = {
+    "anthropic": Provider(
+        "anthropic", "langchain_anthropic", ("anthropic_api_key", "llm_api_key"), _anthropic, _anthropic_exists
+    ),
+    "openai": Provider("openai", "langchain_openai", ("openai_api_key",), _openai),
+    "mistral": Provider("mistral", "langchain_mistralai", ("mistral_api_key",), _mistral, embed=_mistral_embed),
+}
+
+
+def classify(exc: BaseException) -> tuple[str, str]:
+    """(kind of failure, readable message). Works for Anthropic, OpenAI and plain Python errors."""
+    if isinstance(exc, Failure):
+        return exc.kind, str(exc)
+    name = type(exc).__name__
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    text = redact(str(exc))[:300] or name
+    low = text.lower()
+    if "timeout" in name.lower() or isinstance(exc, TimeoutError) or status in (408, 504):
+        return "timeout", text
+    if "credit balance" in low or "billing" in low or "spend limit" in low or status == 402:
+        return "credit", text
+    if status == 429:
+        return "rate_limit", text
+    if status == 529 or "overloaded" in low:
+        return "overloaded", text
+    if status in (401, 403):
+        return "auth", text
+    if status == 404:
+        return "not_found", text
+    if isinstance(status, int) and status >= 500:
+        return "server_error", text
+    if isinstance(status, int) and status >= 400:
+        return "bad_request", text
+    if "connection" in name.lower() or isinstance(exc, ConnectionError | OSError):
+        return "connection", text
+    return "unexpected", f"{name}: {text}"
+
+
+def _retry_after(exc: BaseException) -> float:
+    try:
+        return min(float(exc.response.headers.get("retry-after", 0)), 60.0)  # type: ignore[attr-defined]
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def _dump(messages: list[BaseMessage]) -> str:
+    out = []
+    for m in messages:
+        item = {"role": m.type, "content": m.content}
+        if getattr(m, "tool_calls", None):
+            item["tool_calls"] = [{"name": c["name"], "args": c["args"]} for c in m.tool_calls]
+        out.append(item)
+    return redact(json.dumps(out, ensure_ascii=False, default=str))
+
+
+def text_of(message: BaseMessage) -> str:
+    """The plain text of a message (Claude may answer with a list of content blocks)."""
+    if isinstance(message.content, str):
+        return message.content
+    return "".join(b.get("text", "") for b in message.content if isinstance(b, dict) and b.get("type") == "text")
+
+
+# ---------------------------------------------------------------------- the gateway
+class Gateway:
+    def __init__(
+        self,
+        store: Store,
+        settings: Callable[[], Settings],
+        feed: Any = None,
+        providers: dict[str, Provider] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self.store, self.settings, self.feed, self.sleep = store, settings, feed, sleep
+        self.providers = PROVIDERS if providers is None else providers
+        self._clients: dict[tuple[Any, ...], BaseChatModel] = {}
+
+    def _rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self.store._lock:
+            return [dict(r) for r in self.store.conn.execute(sql, args).fetchall()]
+
+    def _write(self, sql: str, args: tuple[Any, ...] = ()) -> None:
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(sql, args)
+
+    # ------------------------------------------------------------------ providers and catalog
+    def key(self, provider: str) -> str:
+        s, p = self.settings(), self.providers.get(provider)
+        value = next((getattr(s, k).value for k in (p.keys if p else ()) if getattr(s, k).value), "")
+        add_secret(value)
+        return value
+
+    def provider_status(self, name: str) -> tuple[bool, str]:
+        p = self.providers.get(name)
+        if p is None:
+            return False, f"unknown provider {name!r}; known: {', '.join(self.providers)}"
+        if p.package and importlib.util.find_spec(p.package) is None:
+            return False, f"the {p.package.replace('_', '-')} package is not installed"
+        if not self.key(name):
+            return False, f"no API key: put {p.keys[0].upper()} (or ASSISTANT_{p.keys[0].upper()}) in .env"
+        return True, "ready"
+
+    def providers_list(self) -> list[dict[str, Any]]:
+        models = self.models()
+        out = []
+        for name in self.providers:
+            ok, why = self.provider_status(name)
+            out.append(
+                {
+                    "name": name,
+                    "available": ok,
+                    "status": why,
+                    "key": "set" if self.key(name) else "missing",
+                    "models": [m for m in models if m["provider"] == name],
+                }
+            )
+        return out
+
+    def models(self) -> list[dict[str, Any]]:
+        default = self.default()
+        rows = self._rows("SELECT * FROM llm_models ORDER BY provider, tier, id")
+        return [{**r, "enabled": bool(r["enabled"]), "default": r["id"] == default} for r in rows]
+
+    def model(self, model_id: str) -> dict[str, Any]:
+        rows = self._rows("SELECT * FROM llm_models WHERE id = ?", (model_id,))
+        if not rows:
+            known = ", ".join(r["id"] for r in self._rows("SELECT id FROM llm_models ORDER BY id"))
+            raise NotFound(f"model {model_id!r} is not in the catalog; known: {known}")
+        return {**rows[0], "enabled": bool(rows[0]["enabled"])}
+
+    def _validate(self, values: dict[str, Any]) -> dict[str, Any]:
+        unknown = set(values) - set(FIELDS)
+        if unknown:
+            raise Invalid(f"unknown fields: {', '.join(sorted(unknown))}; allowed: {', '.join(FIELDS)}")
+        for name in ("input_price", "output_price", "long_input_price", "long_output_price"):
+            if values.get(name) is not None and (not isinstance(values[name], int | float) or values[name] < 0):
+                raise Invalid(f"{name} must be a number of US dollars per million tokens, 0 or more")
+        if "tier" in values and values["tier"] not in (1, 2, 3, 4, 5):
+            raise Invalid("tier must be 1 (light) to 5 (strongest)")
+        if "provider" in values and values["provider"] not in self.providers:
+            raise Invalid(f"unknown provider {values['provider']!r}; known: {', '.join(self.providers)}")
+        if "enabled" in values:
+            values["enabled"] = int(bool(values["enabled"]))
+        return values
+
+    def add_model(self, model_id: str, values: dict[str, Any]) -> dict[str, Any]:
+        if not model_id or len(model_id) > 100 or any(c.isspace() for c in model_id):
+            raise Invalid("give the provider's model name, e.g. claude-sonnet-5-5")
+        if self._rows("SELECT id FROM llm_models WHERE id = ?", (model_id,)):
+            raise Conflict(f"model {model_id!r} is already in the catalog; change it with PATCH")
+        values = self._validate({"provider": "anthropic", "label": model_id, "tier": 2, "enabled": 1, **values})
+        for need in ("input_price", "output_price"):
+            if need not in values:
+                raise Invalid(f"{need} is needed (US dollars per million tokens) so that cost can be worked out")
+        cols = ["id", *values, "updated_at"]
+        self._write(
+            f"INSERT INTO llm_models ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+            (model_id, *values.values(), _now()),
+        )
+        return self.model(model_id)
+
+    def update_model(self, model_id: str, changes: dict[str, Any]) -> dict[str, Any]:
+        self.model(model_id)
+        changes = self._validate(dict(changes))
+        if changes.get("enabled") == 0 and model_id == self.default():
+            raise Conflict(f"{model_id} is the default model: choose another default first (PUT /v1/llm/default)")
+        if changes:
+            sets = ", ".join(f"{k} = ?" for k in changes)
+            self._write(
+                f"UPDATE llm_models SET {sets}, updated_at = ? WHERE id = ?", (*changes.values(), _now(), model_id)
+            )
+        return self.model(model_id)
+
+    # ------------------------------------------------------------------ the default model and checks
+    def default(self) -> str:
+        return self._rows("SELECT value FROM llm_state WHERE key = 'default_model'")[0]["value"]
+
+    def usable(self, model_id: str) -> tuple[dict[str, Any] | None, str]:
+        """(catalog row, "") when the model can be called now, else (row or None, why not)."""
+        try:
+            row = self.model(model_id)
+        except NotFound as exc:
+            return None, str(exc)
+        if not row["enabled"]:
+            return row, f"{model_id} is disabled in the catalog"
+        if row.get("kind", "chat") != "chat":
+            return row, f"{model_id} is an {row['kind']} model, not a chat model"
+        ok, why = self.provider_status(row["provider"])
+        return (row, "") if ok else (row, f"{model_id}: {why}")
+
+    def check(self, model_id: str, against: str | None = None, probe: bool = True) -> dict[str, Any]:
+        """Problems stop the change; warnings need a confirmation."""
+        row, why = self.usable(model_id)
+        problems, warnings = ([why] if why else []), []
+        if row and not problems and probe and (p := self.providers[row["provider"]]).exists:
+            found = p.exists(model_id, self.key(row["provider"]))
+            if found is False:
+                problems.append(f"{row['provider']} says there is no model called {model_id}")
+            elif found is None:
+                warnings.append(
+                    f"could not confirm {model_id} with {row['provider']} (no connection, or the key was not accepted)"
+                )
+        against = against or self.default()
+        if row and not problems and against != model_id:
+            try:
+                cur = self.model(against)
+            except NotFound:
+                cur = None
+            if cur:
+                if row["tier"] > cur["tier"]:
+                    warnings.append(
+                        f"{model_id} is notably stronger than {against} (tier {row['tier']} vs "
+                        f"{cur['tier']}); answers may be slower and cost more"
+                    )
+                old, new = cur["input_price"] + cur["output_price"], row["input_price"] + row["output_price"]
+                if new >= 2 * old and new > 0:
+                    times = f"{new / old:.0f} times" if old else "much more than"
+                    warnings.append(
+                        f"{model_id} costs {times} as much as {against} per token "
+                        f"(${row['input_price']}/${row['output_price']} vs "
+                        f"${cur['input_price']}/${cur['output_price']} per million in/out)"
+                    )
+        return {
+            "model": model_id,
+            "ok": not problems,
+            "problems": problems,
+            "warnings": warnings,
+            "compared_with": against,
+        }
+
+    def set_default(self, model_id: str, confirm: bool = False) -> dict[str, Any]:
+        old = self.default()
+        result = self.check(model_id, against=old)
+        if not result["ok"]:
+            raise ModelUnavailable("the default model was NOT changed: " + "; ".join(result["problems"]), result)
+        if result["warnings"] and not confirm:
+            raise ConfirmNeeded(
+                "the default model was NOT changed yet: "
+                + "; ".join(result["warnings"])
+                + ". Send the same request with confirm: true to change it anyway.",
+                result,
+            )
+        self._write("UPDATE llm_state SET value = ? WHERE key = 'default_model'", (model_id,))
+        OBSERVER.record("llm.default_changed", old=old, new=model_id, warnings=len(result["warnings"]))
+        log.info("default model changed from %s to %s", old, model_id)
+        return {**result, "default": model_id, "previous": old}
+
+    # ------------------------------------------------------------------ cost
+    @staticmethod
+    def cost(row: dict[str, Any], input_tokens: int, output_tokens: int) -> float:
+        """US dollars. Long prompts use the long-prompt prices where the catalog has them (Haiku 5.5)."""
+        long = row.get("long_threshold") and input_tokens > row["long_threshold"]
+        inp = row["long_input_price"] if long and row.get("long_input_price") is not None else row["input_price"]
+        out = row["long_output_price"] if long and row.get("long_output_price") is not None else row["output_price"]
+        return round((input_tokens * inp + output_tokens * out) / 1_000_000, 8)
+
+    # ------------------------------------------------------------------ calling
+    def _client(self, row: dict[str, Any]) -> BaseChatModel:
+        s, key = self.settings(), self.key(row["provider"])
+        ident = (row["id"], row["provider"], hash(key), s.llm_max_tokens, s.llm_timeout_seconds)
+        if ident not in self._clients:
+            self._clients[ident] = self.providers[row["provider"]].make(row["id"], key, s)
+        return self._clients[ident]
+
+    def _record(self, **c: Any) -> dict[str, Any]:
+        c = {
+            "id": uuid.uuid4().hex,
+            "created_at": _now(),
+            "error_kind": None,
+            "error": None,
+            "output": None,
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "cost": 0.0,
+            "latency_ms": 0.0,
+            **c,
+        }
+        cols = list(c)
+        self._write(
+            f"INSERT INTO llm_calls ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})", tuple(c.values())
+        )
+        short = {
+            k: c[k]
+            for k in ("request_id", "attempt", "model", "error_kind", "input_tokens", "output_tokens", "assistant")
+        }
+        OBSERVER.record(
+            "llm.call",
+            status="ok" if c["status"] == "ok" else "error",
+            duration_ms=c["latency_ms"],
+            cost_usd=c["cost"],
+            result=c["status"],
+            **short,
+        )
+        if self.feed:
+            self.feed.publish("llm", result=c["status"], cost=c["cost"], **short)
+        return c
+
+    def call(
+        self,
+        messages: list[BaseMessage],
+        tools: list[dict[str, Any]] | None = None,
+        *,
+        model: str | None = None,
+        assistant: str | None = None,
+        conversation_id: str | None = None,
+        turn_id: str | None = None,
+        prompt_version: int | None = None,
+    ) -> AIMessage:
+        s = self.settings()
+        request_id, warnings = uuid.uuid4().hex, []
+        if model:  # a model asked for by name is checked like a new default
+            checked = self.check(model, probe=False)
+            if not checked["ok"]:
+                raise ModelUnavailable("; ".join(checked["problems"]), checked)
+            warnings = checked["warnings"]
+        first = model or self.default()
+        chain = [(first, "asked for by name" if model else "the default model")]
+        chain += [(m, f"fallback {i} after {first}") for i, m in enumerate(s.llm_fallbacks, 1) if m != first]
+        base = {
+            "request_id": request_id,
+            "turn_id": turn_id,
+            "assistant": assistant,
+            "conversation_id": conversation_id,
+            "prompt_version": prompt_version,
+            "input": _dump(messages),
+        }
+        tried, attempt = [], 0
+        for model_id, reason in chain:
+            row, why = self.usable(model_id)
+            if why:
+                attempt += 1
+                self._record(
+                    **base,
+                    attempt=attempt,
+                    model=model_id,
+                    provider=row["provider"] if row else "?",
+                    reason=reason,
+                    status="skipped",
+                    error_kind="unavailable",
+                    error=why,
+                )
+                tried.append(f"{model_id}: skipped ({why})")
+                continue
+            llm = self._client(row)
+            if tools:
+                llm = llm.bind_tools(tools)
+            failures = []
+            for retry in range(s.llm_retries + 1):
+                attempt += 1
+                t0 = time.perf_counter()
+                try:
+                    msg = llm.invoke(messages)
+                    if not text_of(msg).strip() and not getattr(msg, "tool_calls", None):
+                        raise Failure("bad_output", "the model returned an empty answer")
+                except Exception as exc:  # noqa: BLE001 - every failure is classified and recorded
+                    kind, text = classify(exc)
+                    ms = round((time.perf_counter() - t0) * 1000, 3)
+                    self._record(
+                        **base,
+                        attempt=attempt,
+                        model=model_id,
+                        provider=row["provider"],
+                        reason=reason if retry == 0 else f"retry {retry} ({failures[-1]})",
+                        status="error",
+                        error_kind=kind,
+                        error=text,
+                        latency_ms=ms,
+                    )
+                    failures.append(kind)
+                    if kind in s.llm_retry_on and retry < s.llm_retries:
+                        self.sleep(max(s.llm_retry_wait_seconds * 2**retry, _retry_after(exc)))
+                        continue
+                    tried.append(f"{model_id}: {', '.join(failures)}")
+                    if kind in s.llm_fallback_on:
+                        break
+                    raise CallFailed(
+                        f"{model_id} failed ({kind}): {text}. A {kind} failure is not passed to another "
+                        "model (setting llm_fallback_on).",
+                        {"request_id": request_id, "tried": tried},
+                    ) from None
+                else:
+                    usage = msg.usage_metadata or {}
+                    tin, tout = int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+                    rec = self._record(
+                        **base,
+                        attempt=attempt,
+                        model=model_id,
+                        provider=row["provider"],
+                        reason=reason if retry == 0 else f"retry {retry} ({failures[-1]})",
+                        status="ok",
+                        output=redact(
+                            json.dumps(
+                                {
+                                    "text": text_of(msg),
+                                    "tool_calls": [{"name": c["name"], "args": c["args"]} for c in msg.tool_calls],
+                                },
+                                ensure_ascii=False,
+                                default=str,
+                            )
+                        ),
+                        input_tokens=tin,
+                        output_tokens=tout,
+                        cost=self.cost(row, tin, tout),
+                        latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                    )
+                    msg.response_metadata["gateway"] = {
+                        "request_id": request_id,
+                        "model": model_id,
+                        "reason": reason,
+                        "attempts": attempt,
+                        "cost": rec["cost"],
+                        "warnings": warnings,
+                    }
+                    return msg
+        OBSERVER.record("llm.exhausted", status="error", request_id=request_id, tried=len(tried))
+        raise Exhausted(
+            "every model and retry was used up, nothing answered. Tried: " + "; ".join(tried) + ". "
+            "Check your connection, key and credit, or add models to llm_fallbacks.",
+            {"request_id": request_id, "tried": tried},
+        )
+
+    def embed(self, texts: list[str], purpose: str = "index") -> list[list[float]]:
+        """Vectors for texts with the embedding_model setting (M6). Retried like chat calls; never falls back to
+        another model (vectors of different models cannot be compared). Recorded with an estimated cost."""
+        s = self.settings()
+        row = self.model(s.embedding_model)
+        if row.get("kind") != "embedding" or not row["enabled"]:
+            raise ModelUnavailable(f"{s.embedding_model} is not an enabled embedding model in the catalog")
+        p = self.providers.get(row["provider"])
+        ok, why = self.provider_status(row["provider"])
+        if not ok or p is None or p.embed is None:
+            raise ModelUnavailable(f"meaning-based search is off: {why if not ok else 'provider cannot embed'}")
+        ident = ("embed", row["id"], hash(self.key(row["provider"])), s.llm_timeout_seconds)
+        if ident not in self._clients:
+            self._clients[ident] = p.embed(row["id"], self.key(row["provider"]), s)
+        client, request_id = self._clients[ident], uuid.uuid4().hex
+        chars = sum(len(t) for t in texts)
+        base = {
+            "request_id": request_id,
+            "assistant": purpose,
+            "model": row["id"],
+            "provider": row["provider"],
+            "input": json.dumps([{"role": "embedding", "content": f"{len(texts)} passages, {chars} characters"}]),
+        }
+        for retry in range(s.llm_retries + 1):
+            t0 = time.perf_counter()
+            try:
+                vectors = client.embed_documents(texts) if purpose == "index" else [client.embed_query(texts[0])]
+            except Exception as exc:  # noqa: BLE001 - classified and recorded
+                kind, text = classify(exc)
+                self._record(
+                    **base,
+                    attempt=retry + 1,
+                    reason="embedding",
+                    status="error",
+                    error_kind=kind,
+                    error=text,
+                    latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+                )
+                if kind in s.llm_retry_on and retry < s.llm_retries:
+                    self.sleep(max(s.llm_retry_wait_seconds * 2**retry, _retry_after(exc)))
+                    continue
+                raise Exhausted(f"embedding failed ({kind}): {text}", {"request_id": request_id}) from None
+            tokens = chars // 4 + 1  # the provider does not report it here: estimated, about 4 characters a token
+            self._record(
+                **base,
+                attempt=retry + 1,
+                reason="embedding (tokens estimated)",
+                status="ok",
+                input_tokens=tokens,
+                cost=self.cost(row, tokens, 0),
+                latency_ms=round((time.perf_counter() - t0) * 1000, 3),
+            )
+            return vectors
+        raise Exhausted("embedding failed", {"request_id": request_id})  # not reached
+
+    # ------------------------------------------------------------------ reading the records
+    def calls(self, request_id: str | None = None, turn_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        where, args = [], []
+        for name, value in (("request_id", request_id), ("turn_id", turn_id)):
+            if value:
+                where.append(f"{name} = ?")
+                args.append(value)
+        sql = "SELECT * FROM llm_calls" + (" WHERE " + " AND ".join(where) if where else "")
+        rows = self._rows(sql + " ORDER BY created_at DESC, attempt DESC LIMIT ?", (*args, limit))
+        for r in rows:
+            r["input"] = json.loads(r["input"])
+            r["output"] = json.loads(r["output"]) if r["output"] else None
+        return rows
+
+    def request(self, request_id: str) -> dict[str, Any]:
+        """Which model answered a request and why, with every try before it (stretch)."""
+        tries = sorted(self.calls(request_id=request_id, limit=100), key=lambda r: r["attempt"])
+        if not tries:
+            raise NotFound(f"no model request {request_id}")
+        ok = [t for t in tries if t["status"] == "ok"]
+        handled = f"{ok[0]['model']} ({ok[0]['reason']})" if ok else "nobody: every try failed"
+        return {
+            "request_id": request_id,
+            "handled_by": handled,
+            "cost": round(sum(t["cost"] for t in tries), 8),
+            "tries": [
+                {
+                    k: t[k]
+                    for k in (
+                        "attempt",
+                        "model",
+                        "reason",
+                        "status",
+                        "error_kind",
+                        "error",
+                        "input_tokens",
+                        "output_tokens",
+                        "cost",
+                        "latency_ms",
+                    )
+                }
+                for t in tries
+            ],
+        }
+
+    def usage(self, since: str | None = None, until: str | None = None, by: str = "model") -> dict[str, Any]:
+        groups = {
+            "model": "model",
+            "assistant": "COALESCE(assistant, '-')",
+            "day": "substr(created_at, 1, 10)",
+            "provider": "provider",
+            "status": "status",
+            "prompt": "COALESCE(assistant, '-') || ' v' || COALESCE(prompt_version, 0)",
+        }
+        if by not in groups:
+            raise Invalid(f"by must be one of: {', '.join(groups)}")
+        where, args = "created_at >= ? AND created_at < ?", (since or "0000", until or "9999")
+        sums = (
+            "COUNT(*) AS calls, SUM(status = 'error') AS failed, SUM(status = 'skipped') AS skipped, "
+            "SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, ROUND(SUM(cost), 6) AS cost"
+        )
+        total = self._rows(f"SELECT COUNT(DISTINCT request_id) AS requests, {sums} FROM llm_calls WHERE {where}", args)[
+            0
+        ]
+        rows = self._rows(
+            f"SELECT {groups[by]} AS name, {sums} FROM llm_calls WHERE {where} GROUP BY name ORDER BY cost DESC, name",
+            args,
+        )
+        top = self._rows(
+            f"SELECT request_id, MAX(assistant) AS assistant, GROUP_CONCAT(DISTINCT model) AS models, "
+            f"SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens, "
+            f"ROUND(SUM(cost), 6) AS cost, COUNT(*) AS tries FROM llm_calls WHERE {where} "
+            "GROUP BY request_id ORDER BY SUM(cost) DESC LIMIT 5",
+            args,
+        )
+        total = {k: (v or 0) for k, v in total.items()}
+        return {
+            "total_cost_usd": total.pop("cost"),
+            **total,
+            "by": by,
+            "groups": rows,
+            "most_expensive_requests": top,
+            "note": "cost = tokens x catalog price; most of a long chat's cost is input: the history sent each time",
+        }
+
+
+class GatewayChatModel(BaseChatModel):
+    """A LangChain chat model whose every call goes through the Gateway (so agents can use it as any model)."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    gateway: Any
+    use_model: str | None = None
+    context: dict[str, Any] = {}
+    tools: list[dict[str, Any]] = []
+
+    @property
+    def _llm_type(self) -> str:
+        return "local-assistant-gateway"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "GatewayChatModel":
+        return self.model_copy(update={"tools": [convert_to_openai_tool(t) for t in tools]})
+
+    def _generate(
+        self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
+    ) -> ChatResult:
+        msg = self.gateway.call(messages, self.tools, model=self.use_model, **self.context)
+        return ChatResult(generations=[ChatGeneration(message=msg)])
+'@
+#<<<<< END STEP 4.02 <<<<< copy up to the line above
+You should see:    wrote src/assistant/gateway.py
+
+--- STEP 4.03: src/assistant/knowledge.py - NEW, 968 lines. indexing, hybrid search, boundary, repair, quality score, contradictions, graph, the three assistants
+#>>>>> BEGIN STEP 4.03 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/knowledge.py' @'
+"""Knowledge (M6): answer from the user's own documents, with evidence, inside the access boundary.
+
+- Index: a workspace folder (M3 boundary) is read as an M4 job; only new or changed files are processed
+  (sha256), moved/renamed files keep their passages, exact copies count once, deleted files are removed.
+  Text goes to SQLite (passages + keyword index); vectors (Mistral embeddings) go to Chroma. A crash part-way
+  leaves at most extra vectors or a file not yet updated: the next run or POST /v1/knowledge/repair fixes it,
+  and the vector side can always be rebuilt from the passages in SQLite.
+- Search: keyword (SQLite FTS5, bm25) + meaning (Chroma, cosine) -> reciprocal-rank fusion -> re-ranked by how
+  many of the question's words a passage has and by version (newest of a family first); each passage says why.
+  Only passages that are evidence are returned: nothing found -> an empty list, never a guess.
+- Boundary: only documents in workspaces the asker may reach (setting `workspaces`, per-assistant lists), never
+  files matching rag_exclude, and never anything outside a workspace folder.
+- Contradictions: facts like "Annual leave: 24 days" that differ between documents are reported, not resolved.
+- Quality: a question set (question + the file that answers it, or none) is scored; runs are kept and compared.
+- Graph: who worked with whom on which project and when, extracted by the model, kept only with a quote from the
+  document; reusable for meetings (M7).
+"""
+
+import os
+
+os.environ["ANONYMIZED_TELEMETRY"] = "False"  # Chroma: no usage statistics leave the machine
+
+import fnmatch  # noqa: E402
+import hashlib  # noqa: E402
+import html.parser  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import threading  # noqa: E402
+import uuid  # noqa: E402
+import zipfile  # noqa: E402
+from collections.abc import Callable  # noqa: E402
+from datetime import UTC, datetime  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any  # noqa: E402
+
+from langchain_core.messages import HumanMessage  # noqa: E402
+
+from . import db, workspace  # noqa: E402
+from .gateway import Exhausted, Gateway, ModelUnavailable, text_of  # noqa: E402
+from .observe import OBSERVER  # noqa: E402
+from .services import Invalid, NotFound, Services  # noqa: E402
+from .settings import Settings  # noqa: E402
+
+TEXT = {".txt", ".md", ".csv", ".json", ".html", ".htm", ".pdf", ".docx", ".xlsx"}
+PICTURES = {".png", ".jpg", ".jpeg"}
+TABLES = {".csv", ".xlsx"}
+VERSION = re.compile(
+    r"(?i)(\bv\d+(\.\d+)*\b|\bversion\s*\d+|\bfinal\b|\bdraft\b|\bcopy\b|\bold\b|\bnew\b|\blatest\b|"
+    r"\b(19|20)\d{2}([-_]\d{2}){0,2}\b|\(\d+\))"
+)
+COPY = re.compile(r"(?i)\bcopy\b|\(\d+\)|\bduplicate\b")
+STOP = set(  # words that say nothing about the content ("How many days do we get?" -> days)
+    "a an the of to in on for and or is are was were be been by with at as it its this that these those what which "
+    "who whom whose when where how why do does did doing my our your their his her from about there any all some "
+    "many much more most get got we i me us you he she they them can could would should will shall may might must "
+    "have has had please tell give show find list know say says said also just than then so if into out up".split()
+)
+FACT = re.compile(
+    r"(?im)^[\s*#>-]*(?P<key>[A-Za-z][\w /&()'-]{2,50}?)\s*(?::|=|\s-\s|\bis\b|\bare\b|\bwill be\b)\s*"
+    r"(?P<value>[^\n.;]{1,80})"
+)
+_CLIENTS: dict[str, Any] = {}
+_LOCK = threading.RLock()
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def family(name: str) -> str:
+    """The document a file is a version of: 'Charter v2 (final).md' and 'charter-v1.md' -> 'charter'."""
+    stem = Path(name).stem
+    return re.sub(r"[\W_]+", " ", VERSION.sub(" ", stem)).strip().lower() or stem.lower()
+
+
+def words(text: str) -> list[str]:
+    return [w for w in re.findall(r"[a-z0-9]+", text.lower()) if w not in STOP and len(w) > 1]
+
+
+class _Html(html.parser.HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        self.parts.append(data)
+
+
+def _decode(data: bytes) -> str:
+    for enc in ("utf-8-sig", "cp1252"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def read_text(path: Path, data: bytes) -> tuple[str, str]:
+    """(text, why there is none). Tables become one line per row, so rows can be found by search."""
+    ext = path.suffix.lower()
+    if ext in PICTURES:
+        return "", "a picture: text inside images is not read (no OCR)"
+    if ext in TABLES:
+        from .tables import load
+
+        columns, rows, blank = load(path, data)
+        lines = [f"Table {path.name}, columns: {', '.join(columns)}"]
+        lines += [f"Row {i}: " + "; ".join(f"{c}={v}" for c, v in row.items() if v != "") for i, row in rows]
+        return "\n".join(lines), ""
+    if ext == ".json":
+        return json.dumps(json.loads(_decode(data)), indent=1, ensure_ascii=False), ""
+    if ext in (".html", ".htm"):
+        parser = _Html()
+        parser.feed(_decode(data))
+        return re.sub(r"\n\s*\n+", "\n\n", "".join(parser.parts)), ""
+    if ext == ".pdf":
+        from pypdf import PdfReader
+
+        text = "\n\n".join((page.extract_text() or "") for page in PdfReader(io.BytesIO(data)).pages)
+        return text, "" if text.strip() else "no text layer (a scan?): text inside images is not read (no OCR)"
+    if ext == ".docx":
+        xml = zipfile.ZipFile(io.BytesIO(data)).read("word/document.xml").decode("utf-8")
+        paragraphs = re.split(r"</w:p>", xml)
+        return "\n".join(re.sub(r"<[^>]+>", "", p) for p in paragraphs).strip(), ""
+    return _decode(data), ""
+
+
+def facts(text: str) -> list[tuple[str, str, str]]:
+    """(key, normalised value, as written) for statements like 'Annual leave: 24 days'. Values need a number."""
+    found = []
+    for m in FACT.finditer(text):
+        key = " ".join(w for w in m["key"].lower().split() if w not in STOP)
+        value = m["value"].strip()
+        if key and re.search(r"\d", value) and not key.startswith("row "):
+            found.append((key, re.sub(r"[\s,]+", "", value.lower()), value))
+    return found
+
+
+def contradictions(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Facts that differ between sources. items: {"source", "text", "date"?, "family"?} - documents here,
+    remembered facts in M7. The disagreement is reported with every value and where it came from."""
+    by_key: dict[str, dict[str, dict[str, Any]]] = {}
+    for item in items:
+        for key, norm, raw in facts(item["text"]):
+            by_key.setdefault(key, {}).setdefault(
+                item["source"],
+                {
+                    "value": raw,
+                    "norm": norm,
+                    "source": item["source"],
+                    "date": item.get("date"),
+                    "family": item.get("family"),
+                },
+            )
+    out = []
+    for key, per_source in by_key.items():
+        values = list(per_source.values())
+        if len(values) > 1 and len({v["norm"] for v in values}) > 1:
+            fams = {v["family"] for v in values}
+            note = (
+                "different versions of the same document: check which one is current"
+                if len(fams) == 1 and None not in fams
+                else "different documents disagree"
+            )
+            out.append(
+                {
+                    "about": key,
+                    "note": note,
+                    "values": sorted(
+                        ({k: v[k] for k in ("value", "source", "date")} for v in values), key=lambda v: v["date"] or ""
+                    ),
+                }
+            )
+    return out
+
+
+class Knowledge:
+    def __init__(self, services: Services, gateway: Gateway, settings: Callable[[], Settings]) -> None:
+        self.services, self.gateway, self.settings, self.store = services, gateway, settings, services.store
+
+    def _rows(self, sql: str, args: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self.store._lock:
+            return [dict(r) for r in self.store.conn.execute(sql, args).fetchall()]
+
+    # ------------------------------------------------------------------ the vector side (Chroma)
+    def _vectors(self) -> Any:
+        """The Chroma collection; a damaged store is moved aside and started again (then repair refills it)."""
+        path = str(self.settings().data_dir / "vectors")
+        meta = {"model": self.settings().embedding_model, "hnsw:space": "cosine"}
+        with _LOCK:
+            if path not in _CLIENTS:
+                import chromadb
+                from chromadb.config import Settings as ChromaSettings
+
+                def open_() -> Any:
+                    client = chromadb.PersistentClient(path, settings=ChromaSettings(anonymized_telemetry=False))
+                    client.get_or_create_collection("passages", embedding_function=None, metadata=meta).count()
+                    return client
+
+                try:
+                    _CLIENTS[path] = open_()
+                except Exception as exc:  # noqa: BLE001 - a damaged vector store must not stop the assistant
+                    aside = f"{path}-damaged-{datetime.now():%Y%m%d-%H%M%S}"
+                    shutil.move(path, aside)
+                    OBSERVER.record("kb.vectors_damaged", status="error", moved_to=aside, error=str(exc)[:200])
+                    _CLIENTS[path] = open_()
+            return _CLIENTS[path].get_or_create_collection("passages", embedding_function=None, metadata=meta)
+
+    def _embed_store(self, ids: list[str], texts: list[str], meta: list[dict[str, str]]) -> str:
+        """Embed and store vectors; '' when done, else why meaning-based search will miss these passages."""
+        try:
+            for i in range(0, len(texts), 32):
+                vectors = self.gateway.embed(texts[i : i + 32])
+                with _LOCK:
+                    self._vectors().upsert(ids=ids[i : i + 32], embeddings=vectors, metadatas=meta[i : i + 32])
+        except (ModelUnavailable, Exhausted) as exc:
+            return f"keyword search only for now ({exc}); POST /v1/knowledge/repair adds the vectors later"
+        return ""
+
+    def _drop_vectors(self, ids: list[str]) -> None:
+        if ids:
+            with _LOCK:
+                self._vectors().delete(ids=ids)
+
+    # ------------------------------------------------------------------ indexing
+    def _excluded(self, rel: str) -> bool:
+        return any(
+            fnmatch.fnmatch(rel.lower(), p.lower().replace("\\", "/"))
+            or rel.lower().startswith(p.lower().rstrip("/*").replace("\\", "/") + "/")
+            for p in self.settings().rag_exclude
+        )
+
+    def _remove(self, doc: dict[str, Any]) -> None:
+        ids = [r["id"] for r in self._rows("SELECT id FROM kb_chunks WHERE doc_id = ?", (doc["id"],))]
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.executemany("DELETE FROM kb_fts WHERE chunk_id = ?", [(i,) for i in ids])
+            self.store.conn.execute("DELETE FROM kb_graph WHERE source = ?", (f"doc:{doc['id']}",))
+            self.store.conn.execute("DELETE FROM kb_docs WHERE id = ?", (doc["id"],))
+        self._drop_vectors(ids)
+
+    def _save(self, doc: dict[str, Any], chunks: list[str]) -> str:
+        """Vectors first, then the passages in one transaction, then the old vectors go: crash-safe in any order."""
+        old = [r["id"] for r in self._rows("SELECT id FROM kb_chunks WHERE doc_id = ?", (doc["id"],))]
+        ids = [uuid.uuid4().hex for _ in chunks]
+        note = (
+            self._embed_store(ids, chunks, [{"doc_id": doc["id"], "workspace": doc["workspace"]}] * len(ids))
+            if chunks
+            else ""
+        )
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.executemany("DELETE FROM kb_fts WHERE chunk_id = ?", [(i,) for i in old])
+            self.store.conn.execute("DELETE FROM kb_chunks WHERE doc_id = ?", (doc["id"],))
+            self.store.conn.execute("DELETE FROM kb_graph WHERE source = ?", (f"doc:{doc['id']}",))
+            cols = list(doc)
+            self.store.conn.execute(
+                f"INSERT OR REPLACE INTO kb_docs ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                tuple(doc.values()),
+            )
+            self.store.conn.executemany(
+                "INSERT INTO kb_chunks VALUES (?, ?, ?, ?)",
+                [(i, doc["id"], n, t) for n, (i, t) in enumerate(zip(ids, chunks, strict=True))],
+            )
+            self.store.conn.executemany("INSERT INTO kb_fts VALUES (?, ?)", list(zip(ids, chunks, strict=True)))
+        self._drop_vectors(old)
+        return note
+
+    def index(self, name: str, ctx: Any = None) -> dict[str, Any]:
+        """Bring the index of one workspace in step with the files on disk."""
+        from langchain_text_splitters import RecursiveCharacterTextSplitter
+
+        s = self.settings()
+        root = workspace.find(s.workspaces, name)
+        name = root.name
+        splitter = RecursiveCharacterTextSplitter(chunk_size=s.rag_chunk_chars, chunk_overlap=s.rag_overlap_chars)
+        listed = sorted(
+            p.relative_to(root).as_posix()
+            for p in root.rglob("*")
+            if p.is_file() and p.suffix.lower() in TEXT | PICTURES
+        )
+        listed = [r for r in listed if not self._excluded(r)]
+        present = set(listed)
+        known = {d["path"]: d for d in self._rows("SELECT * FROM kb_docs WHERE workspace = ?", (name,))}
+        counts = dict.fromkeys(
+            ("new", "changed", "unchanged", "moved", "duplicate", "no_text", "skipped", "failed", "removed"), 0
+        )
+        notes: list[str] = []
+        fresh: set[str] = set()  # counted as new in this run
+        for i, rel in enumerate(listed):
+            if ctx:
+                ctx.check()
+                ctx.progress(i / max(len(listed), 1), rel)
+            try:
+                real = workspace.resolve(s.workspaces, name, rel)  # a link leading outside is refused here
+                if real.stat().st_size > s.rag_max_file_mb * 1024 * 1024:
+                    raise ValueError(f"bigger than rag_max_file_mb ({s.rag_max_file_mb} MB)")
+                data = real.read_bytes()  # read once: hash and text come from the same bytes
+                modified = datetime.fromtimestamp(real.stat().st_mtime, UTC).isoformat()
+            except FileNotFoundError:
+                present.discard(rel)  # deleted while we were working
+                continue
+            except (workspace.OutsideWorkspace, ValueError, OSError) as exc:
+                self._store_doc(name, rel, "", 0, "skipped", str(exc), known)
+                counts["skipped"] += 1
+                continue
+            sha = hashlib.sha256(data).hexdigest()
+            doc = known.get(rel)
+            if doc and doc["sha256"] == sha and doc["status"] != "failed":
+                counts["unchanged"] += 1
+                continue
+            twin = next(
+                (
+                    d
+                    for d in self._rows(
+                        "SELECT * FROM kb_docs WHERE sha256 = ? AND workspace = ? AND path != ?", (sha, name, rel)
+                    )
+                ),
+                None,
+            )
+            if twin and twin["path"] not in present and not doc:  # moved or renamed: keep its passages
+                with self.store._lock, db.transaction(self.store.conn):
+                    self.store.conn.execute(
+                        "UPDATE kb_docs SET path = ?, name = ?, family = ?, modified_at = ? WHERE id = ?",
+                        (rel, Path(rel).name, family(rel), modified, twin["id"]),
+                    )
+                known.pop(twin["path"], None)
+                counts["moved"] += 1
+                continue
+            if twin and twin["status"] in ("indexed", "no_text"):  # an exact copy: counted once
+                if COPY.search(Path(twin["path"]).stem) and not COPY.search(Path(rel).stem):
+                    # the earlier one is the copy ("report-copy.txt"): this file is kept, the copy is marked
+                    self._store_doc(
+                        name,
+                        twin["path"],
+                        sha,
+                        twin["size"],
+                        "duplicate",
+                        f"same content as {rel}",
+                        {twin["path"]: twin},
+                        twin["modified_at"],
+                    )
+                    counts["new"] -= twin["path"] in fresh
+                else:
+                    self._store_doc(
+                        name, rel, sha, len(data), "duplicate", f"same content as {twin['path']}", known, modified
+                    )
+                    counts["duplicate"] += 1
+                    continue
+                counts["duplicate"] += 1
+            try:
+                text, why = read_text(real, data)
+            except Exception as exc:  # noqa: BLE001 - one unreadable file never stops the rest
+                self._store_doc(name, rel, sha, len(data), "failed", f"could not read it: {exc}"[:300], known, modified)
+                counts["failed"] += 1
+                continue
+            chunks = splitter.split_text(text) if text.strip() else []
+            status = "indexed" if chunks else "no_text"
+            note = self._store_doc(name, rel, sha, len(data), status, why, known, modified, chunks)
+            if note and note not in notes:
+                notes.append(note)
+            counts["no_text" if status == "no_text" else ("changed" if doc else "new")] += 1
+            if not doc and status == "indexed":
+                fresh.add(rel)
+        for rel, doc in known.items():
+            if rel not in present:
+                self._remove(doc)
+                counts["removed"] += 1
+        with _LOCK:  # vectors a crash left behind (written, but their passages never saved) are removed
+            stored = set(self._vectors().get(where={"workspace": name}, include=[])["ids"])
+        kept = {
+            r["id"]
+            for r in self._rows(
+                "SELECT c.id FROM kb_chunks c JOIN kb_docs d ON d.id = c.doc_id WHERE d.workspace = ?", (name,)
+            )
+        }
+        self._drop_vectors(list(stored - kept))
+        counts["stray_vectors_removed"] = len(stored - kept)
+        OBSERVER.record("kb.indexed", workspace=name, **counts)
+        return {"workspace": name, "files": len(listed), **counts, "notes": notes}
+
+    def _store_doc(
+        self,
+        ws: str,
+        rel: str,
+        sha: str,
+        size: int,
+        status: str,
+        detail: str,
+        known: dict[str, Any],
+        modified: str | None = None,
+        chunks: list[str] | None = None,
+    ) -> str:
+        old = known.get(rel)
+        doc = {
+            "id": old["id"] if old else uuid.uuid4().hex,
+            "workspace": ws,
+            "path": rel,
+            "name": Path(rel).name,
+            "family": family(rel),
+            "kind": Path(rel).suffix.lower().lstrip("."),
+            "sha256": sha,
+            "size": size,
+            "modified_at": modified or _now(),
+            "status": status,
+            "detail": detail,
+            "chunks": len(chunks or []),
+            "indexed_at": _now(),
+            "graph_at": None,
+        }
+        return self._save(doc, chunks or [])
+
+    # ------------------------------------------------------------------ state, repair, rebuild
+    def status(self) -> dict[str, Any]:
+        """What is in the index (stretch): documents per workspace and state, passages, vectors, problems."""
+        allowed = {w.name for w in self.settings().workspaces}
+        per = self._rows(
+            "SELECT workspace, status, COUNT(*) AS n, SUM(chunks) AS chunks, MAX(indexed_at) AS last "
+            "FROM kb_docs GROUP BY workspace, status ORDER BY workspace, status"
+        )
+        chunks = {r["id"] for r in self._rows("SELECT id FROM kb_chunks")}
+        try:
+            with _LOCK:
+                col = self._vectors()
+                vec = set(col.get(include=[])["ids"])
+                model = (col.metadata or {}).get("model")
+        except Exception as exc:  # noqa: BLE001
+            vec, model = set(), f"unreadable: {exc}"
+        problems = []
+        if chunks - vec:
+            problems.append(f"{len(chunks - vec)} passages have no vector (keyword search still finds them): repair")
+        if vec - chunks:
+            problems.append(f"{len(vec - chunks)} vectors belong to no passage (left by a crash): repair")
+        if model and model != self.settings().embedding_model:
+            problems.append(
+                f"vectors were made with {model}, the setting says {self.settings().embedding_model}: rebuild"
+            )
+        gone = sorted({r["workspace"] for r in per} - allowed)
+        if gone:
+            problems.append(f"not in the workspaces setting, so never shown: {', '.join(gone)}")
+        return {
+            "workspaces": per,
+            "passages": len(chunks),
+            "vectors": len(vec & chunks),
+            "embedding_model": model,
+            "problems": problems,
+            "ok": not problems,
+        }
+
+    def repair(self, rebuild: bool = False, ctx: Any = None) -> dict[str, Any]:
+        """Make the two sides agree again (keyword index from passages; vectors from passages); rebuild = all."""
+        with self.store._lock, db.transaction(self.store.conn):  # the keyword side, always rebuilt (cheap)
+            self.store.conn.execute("DELETE FROM kb_fts")
+            self.store.conn.execute("INSERT INTO kb_fts SELECT id, text FROM kb_chunks")
+        with _LOCK:
+            col = self._vectors()
+            if rebuild or (col.metadata or {}).get("model") != self.settings().embedding_model:
+                client = _CLIENTS[str(self.settings().data_dir / "vectors")]
+                client.delete_collection("passages")
+                col = self._vectors()
+                rebuild = True
+            vec = set(col.get(include=[])["ids"])
+        rows = self._rows(
+            "SELECT c.id, c.text, d.id AS doc_id, d.workspace FROM kb_chunks c "
+            "JOIN kb_docs d ON d.id = c.doc_id ORDER BY d.id, c.n"
+        )
+        orphans = list(vec - {r["id"] for r in rows})
+        self._drop_vectors(orphans)
+        missing = [r for r in rows if r["id"] not in vec]
+        note = ""
+        for i in range(0, len(missing), 64):
+            if ctx:
+                ctx.check()
+                ctx.progress(i / max(len(missing), 1), "adding vectors")
+            part = missing[i : i + 64]
+            note = (
+                self._embed_store(
+                    [r["id"] for r in part],
+                    [r["text"] for r in part],
+                    [{"doc_id": r["doc_id"], "workspace": r["workspace"]} for r in part],
+                )
+                or note
+            )
+            if note:
+                break
+        OBSERVER.record("kb.repaired", rebuilt=rebuild, vectors_added=len(missing), orphans_removed=len(orphans))
+        return {
+            "rebuilt": rebuild,
+            "vectors_added": 0 if note else len(missing),
+            "orphans_removed": len(orphans),
+            "note": note,
+            "status": self.status(),
+        }
+
+    # ------------------------------------------------------------------ search
+    def reach(self, wanted: list[str] | None = None) -> list[str]:
+        allowed = [w.name for w in self.settings().workspaces]
+        if wanted is None:
+            return allowed
+        return [w for w in allowed if w.lower() in {x.lower() for x in wanted}]
+
+    def search(self, query: str, reach: list[str], k: int | None = None) -> dict[str, Any]:
+        s = self.settings()
+        k = k or s.rag_top_k
+        terms = words(query)
+        if not query.strip():
+            raise Invalid("give something to look for")
+        docs = (
+            {
+                d["id"]: d
+                for d in self._rows(
+                    "SELECT * FROM kb_docs WHERE status = 'indexed' AND lower(workspace) IN "
+                    f"({', '.join('?' * len(reach))})",
+                    tuple(w.lower() for w in reach),
+                )
+            }
+            if reach
+            else {}
+        )
+        docs = {i: d for i, d in docs.items() if not self._excluded(d["path"])}
+        result: dict[str, Any] = {"query": query, "searched_workspaces": reach, "mode": "keyword + meaning"}
+        if not docs:
+            return {
+                **result,
+                "passages": [],
+                "conflicts": [],
+                "answer_possible": False,
+                "note": "no indexed documents you may use: index a workspace first",
+            }
+        found: dict[str, dict[str, Any]] = {}
+        if terms:
+            fts = " OR ".join(f'"{t}"' for t in terms)
+            rows = self._rows(
+                "SELECT f.chunk_id AS id, c.doc_id, c.n, c.text FROM kb_fts f JOIN kb_chunks c ON c.id = f.chunk_id "
+                "WHERE kb_fts MATCH ? ORDER BY bm25(kb_fts) LIMIT 40",
+                (fts,),
+            )
+            for r in [r for r in rows if r["doc_id"] in docs]:
+                found[r["id"]] = {**r, "kw": len(found) + 1}  # keyword rank among the passages you may see
+        try:
+            vec = self.gateway.embed([query], purpose="search")[0]
+            with _LOCK:
+                hits = self._vectors().query(
+                    query_embeddings=[vec], n_results=40, where={"workspace": {"$in": list(reach)}}
+                )
+            order = 0
+            for cid, dist in zip(hits["ids"][0], hits["distances"][0], strict=True):
+                row = self._rows("SELECT id, doc_id, n, text FROM kb_chunks WHERE id = ?", (cid,))
+                if row and row[0]["doc_id"] in docs:
+                    order += 1
+                    found.setdefault(cid, dict(row[0]))
+                    found[cid].update(mr=order, sim=round(1 - dist, 3))
+        except (ModelUnavailable, Exhausted) as exc:
+            result["mode"] = f"keyword only ({exc})"
+        newest: dict[str, str] = {}
+        members: dict[str, int] = {}
+        for d in docs.values():
+            newest[d["family"]] = max(newest.get(d["family"], ""), d["modified_at"])
+            members[d["family"]] = members.get(d["family"], 0) + 1
+        ranked, seen_text = [], set()
+        for p in found.values():
+            d = docs[p["doc_id"]]
+            text = p["text"].lower()
+            cover = sum(t in text for t in set(terms)) / max(len(set(terms)), 1)
+            rrf = (1 / (60 + p["kw"]) if p.get("kw") else 0) + (1 / (60 + p["mr"]) if p.get("mr") else 0)
+            versions = members[d["family"]]
+            latest = d["modified_at"] == newest[d["family"]]
+            adj = 0.0 if versions == 1 else (0.15 if latest else -0.15)
+            score = round(30 * rrf + 0.4 * cover + adj, 4)
+            evidence = (p.get("kw") and cover >= 0.6) or (p.get("sim", 0) >= s.rag_min_similarity / 100)
+            key = re.sub(r"\s+", " ", text)[:300]
+            if not evidence or key in seen_text:
+                continue
+            seen_text.add(key)
+            why = [
+                f"keyword rank {p['kw']}" if p.get("kw") else "no keyword match",
+                f"meaning rank {p['mr']} (similarity {p['sim']:.2f})"
+                if p.get("mr")
+                else "meaning search did not rank it",
+                f"has {round(cover * len(set(terms)))} of {len(set(terms))} question words",
+            ]
+            if versions > 1:
+                why.append(f"{'newest' if latest else 'older'} of {versions} versions of '{d['family']}'")
+            ranked.append(
+                {
+                    "id": p["id"],
+                    "cite": f"{d['name']} #{p['n'] + 1}",
+                    "document": d["path"],
+                    "workspace": d["workspace"],
+                    "modified": d["modified_at"][:10],
+                    "score": score,
+                    "why": "; ".join(why),
+                    "text": p["text"],
+                    "family": d["family"],
+                    "latest": latest,
+                }
+            )
+        ranked.sort(key=lambda p: -p["score"])
+        per_doc: dict[str, int] = {}
+        top = []
+        for p in ranked:  # at most 3 passages from one document, so several documents get a say
+            per_doc[p["document"]] = per_doc.get(p["document"], 0) + 1
+            if per_doc[p["document"]] <= 3 and len(top) < k:
+                top.append(p)
+        conflicts = contradictions(
+            [{"source": p["document"], "text": p["text"], "date": p["modified"], "family": p["family"]} for p in top]
+        )
+        OBSERVER.record(
+            "kb.search", passages=len(top), candidates=len(found), conflicts=len(conflicts), mode=result["mode"]
+        )
+        return {
+            **result,
+            "passages": top,
+            "conflicts": conflicts,
+            "answer_possible": bool(top),
+            "note": "" if top else "nothing in the documents you may use matches this question",
+            "ranking": "keyword (bm25) and meaning (cosine) ranks fused (1/(60+rank) each), then +0.4 x share "
+            "of question words, +/-0.15 for the newest/older version; passages that are not evidence "
+            f"(fewer than 60% of the words, similarity under {s.rag_min_similarity}%) are left out",
+        }
+
+    def all_conflicts(self, reach: list[str]) -> list[dict[str, Any]]:
+        rows = self._rows(
+            "SELECT c.text, d.path, d.modified_at, d.family, d.workspace FROM kb_chunks c JOIN kb_docs d "
+            "ON d.id = c.doc_id WHERE d.status = 'indexed'"
+        )
+        return contradictions(
+            [
+                {"source": r["path"], "text": r["text"], "date": r["modified_at"][:10], "family": r["family"]}
+                for r in rows
+                if r["workspace"] in reach
+            ]
+        )
+
+    # ------------------------------------------------------------------ quality score
+    def evaluate(self, questions: list[dict[str, Any]], reach: list[str], note: str = "") -> dict[str, Any]:
+        """questions: [{"question": ..., "expect": ["file name", ...]}]; expect [] = the documents do not say."""
+        if not questions or not all(isinstance(q.get("question"), str) for q in questions):
+            raise Invalid('give questions like [{"question": "...", "expect": ["charter-v2.md"]}]')
+        s, results = self.settings(), []
+        for q in questions:
+            r = self.search(q["question"], reach)
+            got = [p["document"].lower() for p in r["passages"]]
+            want = [e.lower() for e in q.get("expect", [])]
+            rank = next((i for i, g in enumerate(got) if any(w in g for w in want)), None) if want else None
+            ok = (rank is not None) if want else not got
+            results.append(
+                {
+                    "question": q["question"],
+                    "expect": q.get("expect", []),
+                    "ok": ok,
+                    "rank": None if rank is None else rank + 1,
+                    "found": [p["document"] for p in r["passages"]],
+                    "reciprocal_rank": 1 / (rank + 1) if rank is not None else (1.0 if ok else 0.0),
+                }
+            )
+        score = round(100 * sum(r["ok"] for r in results) / len(results), 1)
+        mrr = round(sum(r["reciprocal_rank"] for r in results) / len(results), 3)
+        config = {
+            "chunk_chars": s.rag_chunk_chars,
+            "overlap": s.rag_overlap_chars,
+            "top_k": s.rag_top_k,
+            "min_similarity": s.rag_min_similarity,
+            "embedding_model": s.embedding_model,
+            "note": note,
+            "mode": "keyword + meaning" if self.gateway.provider_status("mistral")[0] else "keyword only",
+        }
+        before = self._rows("SELECT * FROM kb_evals ORDER BY created_at DESC LIMIT 1")
+        run = {
+            "id": uuid.uuid4().hex,
+            "created_at": _now(),
+            "score": score,
+            "questions": len(results),
+            "config": json.dumps(config),
+            "results": json.dumps(results),
+        }
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute("INSERT INTO kb_evals VALUES (?, ?, ?, ?, ?, ?)", tuple(run.values()))
+        out = {
+            "score": score,
+            "mean_reciprocal_rank": mrr,
+            "questions": len(results),
+            "config": config,
+            "results": results,
+        }
+        if before:
+            prev = {r["question"]: r["ok"] for r in json.loads(before[0]["results"])}
+            change = round(score - before[0]["score"], 1)
+            out["compared_with"] = {
+                "run_at": before[0]["created_at"],
+                "score": before[0]["score"],
+                "change": change,
+                "verdict": "better" if change > 0 else "worse" if change < 0 else "the same",
+                "now_right": [
+                    q for q, ok in ((r["question"], r["ok"]) for r in results) if ok and prev.get(q) is False
+                ],
+                "now_wrong": [
+                    q for q, ok in ((r["question"], r["ok"]) for r in results) if not ok and prev.get(q) is True
+                ],
+            }
+        OBSERVER.record("kb.eval", score=score, questions=len(results))
+        return out
+
+    def evals(self) -> list[dict[str, Any]]:
+        return [
+            {**r, "config": json.loads(r["config"]), "results": json.loads(r["results"])}
+            for r in self._rows("SELECT * FROM kb_evals ORDER BY created_at")
+        ]
+
+    # ------------------------------------------------------------------ knowledge graph
+    def graph_add(self, a: str, rel: str, b: str, date: str | None, source: str, evidence: str) -> None:
+        """One grounded fact (M7 adds meeting facts the same way): source = 'doc:<id>', 'meeting:<id>', ..."""
+        with self.store._lock, db.transaction(self.store.conn):
+            self.store.conn.execute(
+                "INSERT INTO kb_graph VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    uuid.uuid4().hex,
+                    a.strip(),
+                    rel.strip(),
+                    b.strip(),
+                    date or None,
+                    source,
+                    evidence.strip()[:500],
+                    _now(),
+                ),
+            )
+
+    def extract_graph(self, reach: list[str], ctx: Any = None) -> dict[str, Any]:
+        """Ask the model, document by document, who worked with whom on what and when; keep only quoted facts."""
+        docs = [
+            d
+            for d in self._rows(
+                "SELECT * FROM kb_docs WHERE status = 'indexed' AND kind NOT IN ('csv', 'xlsx') "
+                "AND (graph_at IS NULL OR graph_at < indexed_at) ORDER BY path"
+            )
+            if d["workspace"] in reach
+        ]
+        kept = dropped = 0
+        for i, d in enumerate(docs):
+            if ctx:
+                ctx.check()
+                ctx.progress(i / max(len(docs), 1), d["path"])
+            text = "\n".join(
+                r["text"] for r in self._rows("SELECT text FROM kb_chunks WHERE doc_id = ? ORDER BY n", (d["id"],))
+            )[:12000]
+            ask = (
+                "List who worked on which project, with whom and when, as stated in the document below. Reply with "
+                'JSON only: {"facts": [{"person": "...", "project": "...", "role": "...", "date": "YYYY-MM-DD or '
+                'YYYY-MM or empty", "quote": "the exact words of the document that say it"}]}. Only what the '
+                "document says; an empty list if it says nothing like that.\n\nDOCUMENT " + d["path"] + ":\n" + text
+            )
+            reply = text_of(self.gateway.call([HumanMessage(ask)], assistant="knowledge graph"))
+            try:
+                found = json.loads(reply[reply.index("{") : reply.rindex("}") + 1]).get("facts", [])
+            except (ValueError, AttributeError):
+                found = []
+            flat = re.sub(r"\s+", " ", text).lower()
+            for f in found if isinstance(found, list) else []:
+                quote = re.sub(r"\s+", " ", str(f.get("quote", ""))).strip().lower()
+                if f.get("person") and f.get("project") and quote and quote in flat:  # grounded, or not kept
+                    self.graph_add(
+                        f["person"],
+                        f.get("role") or "worked on",
+                        f["project"],
+                        f.get("date") or None,
+                        f"doc:{d['id']}",
+                        f["quote"],
+                    )
+                    kept += 1
+                else:
+                    dropped += 1
+            with self.store._lock, db.transaction(self.store.conn):
+                self.store.conn.execute("UPDATE kb_docs SET graph_at = ? WHERE id = ?", (_now(), d["id"]))
+        return {"documents": len(docs), "facts_kept": kept, "facts_dropped_without_quote": dropped}
+
+    def graph(self, name: str | None, reach: list[str]) -> dict[str, Any]:
+        """Facts about a person or project, and who worked together on what and when - each with its source."""
+        rows = self._rows(
+            "SELECT g.*, d.path, d.workspace FROM kb_graph g LEFT JOIN kb_docs d ON g.source = 'doc:' || d.id"
+        )
+        rows = [r for r in rows if r["workspace"] is None or r["workspace"] in reach]
+        if name:
+            n = name.lower()
+            on = {r["b"].lower() for r in rows if n in r["a"].lower()} | (
+                {n} if any(n in r["b"].lower() for r in rows) else set()
+            )
+            rows = [r for r in rows if n in r["a"].lower() or r["b"].lower() in on or n in r["b"].lower()]
+        facts_ = [
+            {
+                "person": r["a"],
+                "role": r["rel"],
+                "project": r["b"],
+                "date": r["date"],
+                "source": r["path"] or r["source"],
+                "evidence": r["evidence"],
+            }
+            for r in rows
+        ]
+        together: dict[str, dict[str, Any]] = {}
+        for f in facts_:
+            t = together.setdefault(
+                f["project"].lower(), {"project": f["project"], "people": [], "dates": [], "sources": []}
+            )
+            for key, value in (("people", f["person"]), ("dates", f["date"]), ("sources", f["source"])):
+                if value and value not in t[key]:
+                    t[key].append(value)
+        return {
+            "facts": sorted(facts_, key=lambda f: (f["project"], f["date"] or "")),
+            "projects": sorted(together.values(), key=lambda t: t["project"]),
+        }
+
+    def document(self, doc_id: str) -> dict[str, Any]:
+        rows = self._rows("SELECT * FROM kb_docs WHERE id = ?", (doc_id,))
+        if not rows:
+            raise NotFound(f"no indexed document {doc_id}")
+        return rows[0]
+
+    def documents(self, reach: list[str]) -> list[dict[str, Any]]:
+        return [
+            d
+            for d in self._rows(
+                "SELECT id, workspace, path, kind, status, detail, chunks, modified_at, family "
+                "FROM kb_docs ORDER BY workspace, path"
+            )
+            if d["workspace"] in reach
+        ]
+
+
+DOC_PROMPT = (
+    "You answer questions from the user's own documents. Always use search_documents first, and answer ONLY from "
+    "the passages it returns, citing them like [name #n]. If the passages answer only part of the question, answer "
+    "that part and say clearly what the documents do not cover. If nothing is found, say plainly that the documents "
+    "do not contain it; never answer from general knowledge. If passages disagree (CONFLICTS), show each version "
+    "with its source and date and do not pick one silently; if one is an OLDER VERSION, say which is newer."
+)
+RESEARCH_PROMPT = (
+    DOC_PROMPT + " You research across several documents: search more than once with different words, compare "
+    "what each document says, and say where they agree and where they differ. For who worked with whom, on which "
+    "project and when, use who_worked_with and give each fact with its source."
+)
+TABLE_PROMPT = (
+    "You answer questions about the user's tables (CSV and Excel files). Use list_tables, describe_table and "
+    "query_table; never calculate in your head - query_table does the arithmetic. Mention blank rows that were "
+    "skipped, values that are not numbers, and any column describe_table flags as possibly mislabelled. If no table "
+    "holds the answer, say so."
+)
+
+
+def attach(jobs: Any) -> Knowledge:
+    """Knowledge for the M4 job system and the M5 assistants: a "knowledge" job kind, tools, three assistants."""
+    from langchain_core.tools import tool
+
+    from . import tables
+
+    k = Knowledge(jobs.services, jobs.assistants.gateway, jobs.settings)
+
+    def run(ctx: Any, p: dict[str, Any]) -> dict[str, Any]:
+        action = p.get("action", "index")
+        if action == "index":
+            return k.index(p["workspace"], ctx)
+        if action == "graph":
+            return k.extract_graph(k.reach(p.get("workspaces")), ctx)
+        return k.repair(action == "rebuild", ctx)
+
+    def table_file(document: str, reach: list[str]) -> tuple[Path, bytes]:
+        hits = [d for d in k.documents(reach) if d["kind"] in ("csv", "xlsx") and d["path"].lower() == document.lower()]
+        if not hits:
+            raise Invalid(f"no table {document!r} you may use; see list_tables")
+        real = workspace.resolve(k.settings().workspaces, hits[0]["workspace"], hits[0]["path"])
+        return real, real.read_bytes()
+
+    def search_documents(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool(response_format="content_and_artifact")
+        def search_documents(question: str) -> tuple[str, dict[str, Any]]:
+            """Search the user's documents (keyword and meaning). Returns passages to cite as [name #n]."""
+            r = k.search(question, reach)
+            if not r["passages"]:
+                return (
+                    f"NOTHING FOUND: {r['note']}. Say plainly that the documents do not contain this.",
+                    {"sources": [], "conflicts": []},
+                )
+            lines = [
+                f"[{p['cite']}] ({p['document']}, {p['modified']}{'' if p['latest'] else ', OLDER VERSION'}): "
+                f"{p['text']}"
+                for p in r["passages"]
+            ]
+            if r["conflicts"]:
+                lines.append("CONFLICTS (show each, do not pick one silently): " + json.dumps(r["conflicts"]))
+            sources = [
+                {key: p[key] for key in ("id", "cite", "document", "workspace", "modified", "why")}
+                | {"text": p["text"][:300]}
+                for p in r["passages"]
+            ]
+            return "\n\n".join(lines), {"sources": sources, "conflicts": r["conflicts"]}
+
+        return search_documents
+
+    def list_documents(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool
+        def list_documents() -> str:
+            """The documents you may use: path, kind, state (indexed, duplicate, no text ...) and last change."""
+            return json.dumps(
+                [
+                    {x: d[x] for x in ("workspace", "path", "status", "detail", "modified_at")}
+                    for d in k.documents(reach)
+                ][:200]
+            )
+
+        return list_documents
+
+    def who_worked_with(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool
+        def who_worked_with(name: str = "") -> str:
+            """Who worked on which project, with whom and when, each fact with its source. name = a person or
+            project, or empty for everything."""
+            return json.dumps(k.graph(name or None, reach))
+
+        return who_worked_with
+
+    def list_tables(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool
+        def list_tables() -> str:
+            """The tables (CSV and Excel files) you may use."""
+            return json.dumps([d["path"] for d in k.documents(reach) if d["kind"] in ("csv", "xlsx")])
+
+        return list_tables
+
+    def describe_table(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool
+        def describe_table(document: str) -> str:
+            """Columns of a table: type, empty cells, examples, blank rows, possibly mislabelled columns."""
+            return json.dumps(tables.describe(*table_file(document, reach)))
+
+        return describe_table
+
+    def query_table(assistant: str, reach: list[str], tz: Any) -> Any:
+        @tool
+        def query_table(
+            document: str, op: str, column: str = "", where_column: str = "", where_value: str = "", group_by: str = ""
+        ) -> str:
+            """Calculate over a table. op: count, sum, average, min, max or list. Optional filter where_column =
+            where_value (any case) and group_by a column."""
+            return json.dumps(
+                tables.query(*table_file(document, reach), op, column, where_column, where_value, group_by)
+            )
+
+        return query_table
+
+    for factory in (search_documents, list_documents, who_worked_with, list_tables, describe_table, query_table):
+        jobs.assistants.extra_tools[factory.__name__] = factory
+    jobs.assistants.register(
+        "documents", DOC_PROMPT, "questions over your documents, with sources", ("search_documents", "list_documents")
+    )
+    jobs.assistants.register(
+        "research",
+        RESEARCH_PROMPT,
+        "research across several documents, with sources and who worked with whom",
+        ("search_documents", "list_documents", "who_worked_with"),
+    )
+    jobs.assistants.register(
+        "tables",
+        TABLE_PROMPT,
+        "questions about your tables (CSV, Excel): counts, sums, averages",
+        ("list_tables", "describe_table", "query_table"),
+    )
+    jobs.handlers["knowledge"] = run
+    jobs.knowledge = k
+    return k
+'@
+#<<<<< END STEP 4.03 <<<<< copy up to the line above
+You should see:    wrote src/assistant/knowledge.py
+
+--- STEP 9: end of part 1 of 4
+#>>>>> BEGIN STEP 9 >>>>> copy from the line below
+Write-Host "PART 1 OF 4 FINISHED - now run part 2 (M6-instructions-part2-of-4.txt) the same way." -ForegroundColor Green
+#<<<<< END STEP 9 <<<<< copy up to the line above
+You should see: PART 1 OF 4 FINISHED - now run part 2 ... (green)
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M5 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M6-backup-<date> (Step 2).
+
+END OF FILE

@@ -1,0 +1,523 @@
+==============================================================================
+M6-instructions-part4-of-4.txt
+M6 - knowledge and RAG - index a workspace folder (as a job), hybrid search with re-ranking, sources, access boundary, repair, quality score, contradictions, knowledge graph, document/research/table assistants  |  PART 4 OF 4
+==============================================================================
+Upgrades the project from M5 to M6. This part contains: Steps 0-7.2, 4 files.
+Everything needed is inside the files: no zip or source code needed.
+
+ONE LINE DOES EVERYTHING IN THIS PART
+  1. Save this file as Downloads\M6-instructions-part4-of-4.txt.
+  2. In VS Code open the repository (on your milestone-6 branch),
+     Terminal > New Terminal, paste this ONE line, press Enter:
+
+$t=[IO.File]::ReadAllText("$HOME\Downloads\M6-instructions-part4-of-4.txt"); try { foreach($m in [regex]::Matches($t,'(?ms)^#>>>>> BEGIN STEP (?<n>[0-9.]+) >>>>>[^\r\n]*\r?\n(?<b>.*?)\r?\n#<<<<< END STEP \k<n> <<<<<')){ Write-Host "== Step $($m.Groups['n'].Value)" -ForegroundColor DarkGray; . ([scriptblock]::Create($m.Groups['b'].Value)) } } catch { Write-Host "STOPPED at step $($m.Groups['n'].Value): $_" -ForegroundColor Red }
+
+  Run the parts in order: part 1, then part 2, then part 3, then part 4. Each part ends with a green line.
+  If it prints STOPPED in red, see TROUBLESHOOTING at the end, fix it and paste the line again.
+  Every step can be run again safely.
+
+BY HAND (same result): copy each block between '#>>>>> BEGIN STEP' and '#<<<<< END STEP'
+  (the marker lines are comments, copying them does no harm), paste, press Enter.
+==============================================================================
+
+--- STEP 0: check the folder and load the helper commands
+#>>>>> BEGIN STEP 0 >>>>> copy from the line below
+$ErrorActionPreference = 'Stop'
+$env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')
+$global:ProjectRoot = (Get-Location).Path
+if (-not (Test-Path (Join-Path $global:ProjectRoot 'src\main.py'))) { throw "src\main.py not found here. cd into the repository root and run again." }
+function global:Invoke-Checked([string]$Label, [scriptblock]$Command) {
+    Write-Host "-- $Label" -ForegroundColor Cyan
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'   # tools print progress on stderr
+    try { & $Command } finally { $ErrorActionPreference = $old }
+    if ($LASTEXITCODE -ne 0) { throw "$Label failed (exit code $LASTEXITCODE)." }
+}
+function global:Write-ProjectFile([string]$Path, [string]$Text) {
+    $target = Join-Path $global:ProjectRoot $Path
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+    [IO.File]::WriteAllText($target, ($Text -replace "`r`n", "`n") + "`n", (New-Object Text.UTF8Encoding $false))
+    Write-Host "   wrote $Path"
+}
+Write-Host "Ready. Project root: $global:ProjectRoot" -ForegroundColor Green
+#<<<<< END STEP 0 <<<<< copy up to the line above
+You should see: Ready. Project root: ... (green)
+
+--- STEP 4.16: docs/gap-log.md - CHANGED in M6 (replaces the old file), 58 lines. adds the M6 decisions (rows 45-54)
+#>>>>> BEGIN STEP 4.16 >>>>> copy from the line below
+Write-ProjectFile 'docs/gap-log.md' @'
+# Gap log - what the brief did not say and what I decided
+
+| # | Gap | Decision |
+|---|---|---|
+| 1 | Which source wins | defaults < config.toml < .env < environment < `--set` (most specific wins) |
+| 2 | Which settings may change live | values read on every use (log level, time zone, secrets) yes; things bound at start-up (host, port, data folder) need a restart |
+| 3 | Where secrets may live | only `.env` or environment variables; rejected in config.toml and `--set` (shell history) |
+| 4 | Bind address | kept the baseline's `0.0.0.0` so Docker/CI keep working; set `host=127.0.0.1` for local-only |
+| 5 | What a "run" is | one start of the program; each run gets a time-sortable unique id and its own folder |
+| 6 | Where data lives | `%LOCALAPPDATA%\LocalAssistant\data` by default, any absolute path via `data_dir` |
+| 7 | How old saved data keeps opening | every record has `schema_version`; loading upgrades old versions and ignores unknown fields |
+| 8 | Time handling | all times must carry a time zone; events are compared as instants |
+| 9 | Log format | readable on the console, JSON lines in the file (for people and tools) |
+| 10 | Database tooling | Python's built-in `sqlite3` and a small migration list (up and down) - no ORM or new packages needed |
+| 11 | Delete behaviour | trash first (soft delete); a project's tasks go with it, its notes and events are only unlinked (docs/data-rules.md) |
+| 12 | Two writers on one record | merge changes to different fields; same field -> `ConflictError` with both values, nothing lost |
+| 13 | How long data is kept | trash 30 days, history 365 days but newest 10 versions always, expired memories, empty old conversations |
+| 14 | Going back a version | supported; `cancelled` tasks become "not done" on the way down (the only loss) |
+| 15 | Tests and real data | every test uses a temporary folder; a test checks the data folder is never the real one |
+| 16 | Secrets template | no `.env.example` in git (owner's choice); setup creates a local `.env` with empty key slots if none exists, README lists the keys |
+| 17 | Web framework | FastAPI + uvicorn (pinned); docs page files from `swagger_ui_bundle`, so nothing loads from the internet |
+| 18 | Clashing events | allowed and saved; the answer lists the clashes (people do double-book) |
+| 19 | Out-of-date copy | `If-Match: <version>` required for changes; M2 merge rule for different fields, 409 for the same field |
+| 20 | Retried requests | `Idempotency-Key` on creates, remembered 1 day in SQLite; same key + other body = 422 |
+| 21 | Limits | 1 MiB per request (413), 600 requests per minute per client (429 + Retry-After); both settings |
+| 22 | File boundary | deny by default: only folders in `workspaces`, checked after resolving `..` and links |
+| 23 | Repeat rules | daily/weekly/monthly at the same local time in the event's zone; one-off moves max 30 days |
+| 24 | Baseline GET | `/health` and `/` answer `{"status": "ok"}`; other non-API GETs too, as the baseline did |
+| 25 | Hooks | one `hook_command`, background, 30 s limit, JSON on stdin, no secrets in its environment |
+| 26 | Where the queue lives | SQLite (M2 database, migration 4); each worker thread has its own connection |
+| 27 | Jobs that keep failing | retried after 10, 20, 40 s ... (max 1 h), then "dead": kept, shown, sent to hooks, retry by hand |
+| 28 | How much runs at once | `max_background_jobs` (default 2, live); requests never wait for jobs |
+| 29 | Missed while off | reminders late (marked), alerts dropped after 15 min (reason kept), briefings and clean-ups merged |
+| 30 | Time zone of schedules | `local` follows the `timezone` setting (travel); a named zone stays fixed; same clock time across DST |
+| 31 | Streaming technology | Server-Sent Events (`text/event-stream`), not WebSocket: one direction is all M4 needs |
+| 32 | What may be uploaded | txt, md, csv, json, pdf, png, jpg up to 200 MB; content must match the name; programs/archives refused |
+| 33 | What is cached | only calendar answers, max 5 min, dropped as soon as any event changes |
+| 34 | Stretch | pause/resume per kind and "why" on every job done; moving heavy steps to another process not done (threads suffice so far: slowest request 7 ms with the queue full) |
+| 35 | Where the Claude key goes | .env: ANTHROPIC_API_KEY (usual name), ASSISTANT_ANTHROPIC_API_KEY or the M1 ASSISTANT_LLM_API_KEY |
+| 36 | "Notably stronger or more expensive" | a higher strength tier, or at least twice the price per token; both give a warning to confirm |
+| 37 | "Unavailable" | not in the catalog, disabled, provider package missing, no key, or the provider says it does not exist |
+| 38 | Which failures retry / fall back | settings llm_retry_on / llm_fallback_on; bad_request stops at once (retrying cannot fix it) |
+| 39 | Where the default model lives | the database, changed only by the checked route or command (a file edit would skip the checks) |
+| 40 | Second provider | OpenAI is supported if langchain-openai is installed and OPENAI_API_KEY is set; not installed by default (keeps M5 light); tests cover provider fallback with a fake provider |
+| 41 | How chats use M4 | each turn is an "assistant" job: limiter, feed, cancel; tried once, never re-run after a crash |
+| 42 | Shortened history | newest messages within llm_history_tokens + old user messages stating a rule + saved preferences |
+| 43 | Comparing wordings | prompt versions per assistant; replies record the version; thumbs up/down and cost per version |
+| 44 | Stretch | per-assistant style and model, and "which model handled a request and why" are done |
+| 45 | Embeddings | Mistral mistral-embed (MISTRAL_API_KEY); no key = keyword-only search, repair adds vectors later |
+| 46 | Vector store | Chroma (local folder); SQLite keeps the passages, so vectors can always be rebuilt |
+| 47 | Evidence | >= 60% of the question's words, or similarity >= rag_min_similarity (72%); otherwise "not in the documents" |
+| 48 | Versions and copies | family = name without v1/v2/final/draft/copy/years; newest ranked first; exact copies counted once |
+| 49 | Scans and pictures | not read (no OCR); listed as no_text so the user knows |
+| 50 | "Stay out of that folder" | rag_exclude patterns inside a workspace, plus the M3 boundary for everything outside |
+| 51 | Contradiction | the same "key: value with a number" stated differently in two documents |
+| 52 | Graph "right, not just plausible" | the model proposes facts; only those quoted word for word from the document are kept |
+| 53 | Quality score | % of a user-written question set answered from the right file (or correctly "not found"), per run |
+| 54 | Stretch | index state (status) and "why ranked here" (why) are done |
+'@
+#<<<<< END STEP 4.16 <<<<< copy up to the line above
+You should see:    wrote docs/gap-log.md
+
+--- STEP 4.17: docs/rag-rules.md - NEW, 60 lines. rules: indexing, repair, search and ranking, boundary, contradictions, quality score, assistants, graph
+#>>>>> BEGIN STEP 4.17 >>>>> copy from the line below
+Write-ProjectFile 'docs/rag-rules.md' @'
+# Knowledge (RAG) - rules (M6)
+
+## Indexing
+- `POST /v1/knowledge/index {"workspace": "Research"}` runs as an M4 job (kind `knowledge`): follow it on
+  `/v1/jobs/<id>` or `/v1/progress`, cancel it like any job. Only folders in the `workspaces` setting can be
+  indexed; files matching `rag_exclude` (e.g. `['Accountant/*', 'private/*']`) are never read or shown.
+- Formats: .txt .md .csv .json .html .pdf .docx .xlsx; pictures and scanned PDFs are listed as `no_text`
+  (no OCR). Files over `rag_max_file_mb` are skipped. Every file's state is at `GET /v1/knowledge/documents`.
+- Only what changed is processed: a file whose content (sha256) is unchanged is skipped; a moved or renamed
+  file keeps its passages; an exact copy is a `duplicate` (the file without "copy" in its name is kept);
+  deleted files are removed. A file is read once, so an edit during indexing never mixes two versions.
+- Passages are `rag_chunk_chars` long with `rag_overlap_chars` overlap (LangChain text splitter); their text
+  and the keyword index are in SQLite, their vectors (mistral-embed) in Chroma under the data folder.
+- Crash-safe: vectors are written first, then the passages in one transaction, then old vectors removed.
+  After a crash the next index run finishes the work; `POST /v1/knowledge/repair` adds missing vectors and
+  removes stray ones; `{"rebuild": true}` makes every vector again (needed after changing embedding_model).
+  A damaged vector store is moved aside (`vectors-damaged-<time>`) and refilled by repair; keyword search keeps
+  working meanwhile. `GET /v1/knowledge/status` shows the state of the index and its problems.
+
+## Search (`POST /v1/knowledge/search`)
+1. Keyword: SQLite FTS5, bm25. 2. Meaning: the question's embedding against Chroma (cosine).
+3. Fusion: each passage scores 1/(60 + rank) per list (reciprocal-rank fusion).
+4. Re-rank: + 0.4 x share of the question's words in the passage, +0.15 for the newest of several versions of
+   a document, -0.15 for an older one; at most 3 passages per document; identical text once.
+5. Evidence only: a passage counts when it has at least 60% of the question's words, or meaning similarity of at
+   least `rag_min_similarity` %. Nothing left = `answer_possible: false` and an empty list - never a guess.
+Every passage has `why` (its keyword and meaning ranks, similarity, words matched, version) and its source.
+
+## Boundary
+Search sees only workspaces in the setting, and an assistant only its own list
+(`PUT /v1/assistants/documents {"workspaces": ["Research"]}`); a workspace removed from the setting disappears
+from every answer at once (`status` lists it as a problem).
+
+## Contradictions
+Statements like `Annual leave: 24 days` whose values differ between documents are listed in `conflicts`
+(search) and `GET /v1/knowledge/conflicts`, with every value, its source and date; versions of one document
+are marked as such. They are shown, never resolved silently. (M7 reuses this for conflicting memories.)
+
+## Quality score
+`POST /v1/knowledge/eval` with a question set (inline, or a JSON file in a workspace):
+`[{"question": "...", "expect": ["charter-v2"]}, {"question": "...", "expect": []}]` (`[]` = the documents do
+not say). Score = % right (file found in the passages, or nothing found when expected); also mean reciprocal
+rank. Each run is stored with its settings and compared with the previous one: better / worse / the same,
+and which questions changed. `GET /v1/knowledge/evals` lists every run.
+
+## Assistants
+| Name | For | Tools |
+|---|---|---|
+| documents | questions over documents, citing [name #n] | search_documents, list_documents |
+| research | several documents compared; who worked with whom, when | + who_worked_with |
+| tables | CSV/Excel: count, sum, average, min, max, list, filter, group | list_tables, describe_table, query_table |
+Replies carry `sources` (and `conflicts`); they are kept with the conversation.
+
+## Knowledge graph
+`POST /v1/knowledge/graph` (a job) asks the model, for each new or changed document, who worked on which project,
+with whom and when; a fact is kept only if its quote is really in the document. `GET /v1/knowledge/graph?name=`
+lists facts and, per project, the people, dates and sources. (M7 adds meeting facts to the same graph.)
+
+## What leaves the machine
+Only model calls: Mistral embeddings and the chat model. Chroma telemetry is off and no tokenizer is downloaded.
+'@
+#<<<<< END STEP 4.17 <<<<< copy up to the line above
+You should see:    wrote docs/rag-rules.md
+
+--- STEP 4.18: src/assistant/api_knowledge.py - NEW, 127 lines. M6 routes: index, status, documents, search, repair, conflicts, eval, graph
+#>>>>> BEGIN STEP 4.18 >>>>> copy from the line below
+Write-ProjectFile 'src/assistant/api_knowledge.py' @'
+"""M6 routes: index a workspace (a job), search with sources, the index state, repair, conflicts, quality score,
+the knowledge graph. Everything is limited to the workspaces in the `workspaces` setting (M3 boundary).
+"""
+
+import json
+from collections.abc import Callable
+from typing import Any
+
+from fastapi import APIRouter, FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from . import workspace
+from .jobs import JobSystem
+from .services import Forbidden, Invalid
+from .settings import Settings
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class IndexIn(Strict):
+    workspace: str = Field(examples=["Research"])
+
+
+class RepairIn(Strict):
+    rebuild: bool = Field(False, description="true = make every vector again (e.g. after changing embedding_model)")
+
+
+class SearchIn(Strict):
+    query: str = Field(min_length=1, max_length=2000)
+    workspaces: list[str] | None = Field(None, description="only these workspaces; null = every workspace")
+    k: int | None = Field(None, ge=1, le=50)
+
+
+class EvalIn(Strict):
+    questions: list[dict[str, Any]] | None = Field(
+        None,
+        examples=[
+            [
+                {"question": "What is the project budget?", "expect": ["charter-v2.md"]},
+                {"question": "Who won the 1998 World Cup?", "expect": []},
+            ]
+        ],
+    )
+    workspace: str | None = Field(None, description="or read the questions from a JSON file in this workspace")
+    path: str | None = Field(None, examples=["questions.json"])
+    note: str = Field("", max_length=300, description="what changed since the last run, e.g. 'chunk size 800'")
+
+
+def install(app: FastAPI, v1: APIRouter, jobs: JobSystem, settings: Callable[[], Settings]) -> None:
+    k = jobs.knowledge
+
+    def started(job: dict[str, Any]) -> JSONResponse:
+        return JSONResponse(
+            {
+                "job_id": job["id"],
+                "status": job["status"],
+                "why": job["why"],
+                "follow": f"/v1/jobs/{job['id']} or the live feed /v1/progress",
+            },
+            status_code=202,
+        )
+
+    @v1.post("/knowledge/index", tags=["knowledge"], status_code=202)
+    def index(body: IndexIn) -> Any:
+        """Index (or bring up to date) one workspace folder, as a background job you can follow and cancel."""
+        try:
+            name = workspace.find(settings().workspaces, body.workspace).name
+        except workspace.OutsideWorkspace as exc:
+            raise Forbidden(str(exc)) from None
+        return started(jobs.enqueue("knowledge", {"action": "index", "workspace": name}))
+
+    @v1.get("/knowledge/status", tags=["knowledge"])
+    def status() -> Any:
+        """The state of the index: documents per workspace and state, passages, vectors, problems."""
+        return k.status()
+
+    @v1.get("/knowledge/documents", tags=["knowledge"])
+    def documents(workspace: str | None = None) -> Any:
+        """Every document of the workspaces you may use, with its state (indexed, duplicate, no_text ...)."""
+        return k.documents(k.reach([workspace] if workspace else None))
+
+    @v1.post("/knowledge/repair", tags=["knowledge"], status_code=202)
+    def repair(body: RepairIn) -> Any:
+        """Make the keyword and vector sides agree again; rebuild = make every vector again."""
+        return started(jobs.enqueue("knowledge", {"action": "rebuild" if body.rebuild else "repair"}))
+
+    @v1.post("/knowledge/search", tags=["knowledge"])
+    def search(body: SearchIn) -> Any:
+        """Keyword + meaning search, re-ranked; each passage has its source and why it ranked there."""
+        return k.search(body.query, k.reach(body.workspaces), body.k)
+
+    @v1.get("/knowledge/conflicts", tags=["knowledge"])
+    def conflicts() -> Any:
+        """Facts that differ between documents (or versions of one), with every value and its source."""
+        return k.all_conflicts(k.reach())
+
+    @v1.post("/knowledge/eval", tags=["knowledge"])
+    def evaluate(body: EvalIn) -> Any:
+        """Score retrieval on a question set and compare with the last run (better / worse / the same)."""
+        questions = body.questions
+        if questions is None:
+            if not (body.workspace and body.path):
+                raise Invalid("give questions, or workspace and path of a JSON file with them")
+            try:
+                real = workspace.resolve(settings().workspaces, body.workspace, body.path)
+            except workspace.OutsideWorkspace as exc:
+                raise Forbidden(str(exc)) from None
+            questions = json.loads(real.read_text(encoding="utf-8-sig"))
+        return k.evaluate(questions, k.reach(), body.note)
+
+    @v1.get("/knowledge/evals", tags=["knowledge"])
+    def evals() -> Any:
+        """Every quality-score run, oldest first, with its settings - to see if a change helped or hurt."""
+        return k.evals()
+
+    @v1.post("/knowledge/graph", tags=["knowledge"], status_code=202)
+    def build_graph() -> Any:
+        """Extract who worked with whom on which project and when (the model reads each new document)."""
+        return started(jobs.enqueue("knowledge", {"action": "graph"}))
+
+    @v1.get("/knowledge/graph", tags=["knowledge"])
+    def graph(name: str | None = None) -> Any:
+        """Facts about a person or project, and who worked together on what and when, each with its source."""
+        return k.graph(name, k.reach())
+'@
+#<<<<< END STEP 4.18 <<<<< copy up to the line above
+You should see:    wrote src/assistant/api_knowledge.py
+
+--- STEP 4.19: tests/llm_fakes.py - CHANGED in M6 (replaces the old file), 127 lines. adds stand-in embeddings (no internet)
+#>>>>> BEGIN STEP 4.19 >>>>> copy from the line below
+Write-ProjectFile 'tests/llm_fakes.py' @'
+"""Scripted stand-ins for real models, so the M5 tests never call a live model or the internet."""
+
+from typing import Any
+
+import httpx2
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.outputs import ChatGeneration, ChatResult
+from pydantic import ConfigDict
+
+from assistant.gateway import Provider
+
+
+class Scripted(BaseChatModel):
+    """Answers with the next item of its script: an AIMessage, or an exception it raises."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    name_: str = "fake"
+    script: list[Any] = []
+    seen: list[Any] = []  # the messages of every call, newest last
+    bound: list[Any] = []  # the tools it was given
+
+    @property
+    def _llm_type(self) -> str:
+        return "scripted"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> "Scripted":
+        self.bound.append(tools)
+        return self
+
+    def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kwargs: Any) -> ChatResult:
+        self.seen.append(list(messages))
+        if not self.script:
+            raise AssertionError(f"{self.name_} was called more often than scripted")
+        item = self.script.pop(0)
+        if callable(item) and not isinstance(item, BaseException):  # answers depending on what it was asked
+            item = item(messages)
+        if isinstance(item, BaseException):
+            raise item
+        return ChatResult(generations=[ChatGeneration(message=item)])
+
+
+def reply(
+    text: str = "", tool_calls: list[dict[str, Any]] | None = None, tokens: tuple[int, int] = (100, 20)
+) -> AIMessage:
+    calls = [{"name": n, "args": a, "id": f"call{i}", "type": "tool_call"} for i, (n, a) in enumerate(tool_calls or [])]
+    usage = {"input_tokens": tokens[0], "output_tokens": tokens[1], "total_tokens": sum(tokens)}
+    return AIMessage(content=text, tool_calls=calls, usage_metadata=usage)
+
+
+def http_error(status: int, message: str, headers: dict[str, str] | None = None) -> Exception:
+    """The same exception classes the Anthropic SDK raises for an HTTP status."""
+    import anthropic
+
+    cls = {
+        400: anthropic.BadRequestError,
+        401: anthropic.AuthenticationError,
+        404: anthropic.NotFoundError,
+        429: anthropic.RateLimitError,
+        500: anthropic.InternalServerError,
+        529: anthropic.OverloadedError,
+    }[status]
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    response = httpx2.Response(status, headers=headers or {}, request=request)
+    return cls(message, response=response, body=None)
+
+
+def timeout_error() -> Exception:
+    import anthropic
+
+    return anthropic.APITimeoutError(request=httpx2.Request("POST", "https://api.anthropic.com/v1/messages"))
+
+
+class Fakes:
+    """A fake provider: one Scripted model per model name, and a fake "does the model exist" check."""
+
+    def __init__(self, exists: bool | None = True) -> None:
+        self.models: dict[str, Scripted] = {}
+        self.exists_answer = exists
+        self.made_with: list[tuple[str, str]] = []
+
+    def model(self, name: str) -> Scripted:
+        return self.models.setdefault(name, Scripted(name_=name, script=[], seen=[], bound=[]))
+
+    def provider(
+        self, name: str = "anthropic", keys: tuple[str, ...] = ("anthropic_api_key", "llm_api_key")
+    ) -> Provider:
+        def make(model: str, key: str, settings: Any) -> BaseChatModel:
+            self.made_with.append((model, key))
+            return self.model(model)
+
+        return Provider(name, "", keys, make, lambda model, key: self.exists_answer)
+
+
+class WordVectors:
+    """A stand-in embedding model: each word lands in one of 256 slots, so texts sharing words are similar."""
+
+    def __init__(self) -> None:
+        self.calls: list[int] = []
+        self.fail_next: list[Exception] = []
+
+    def _vector(self, text: str) -> list[float]:
+        import hashlib
+        import math
+        import re
+
+        v = [0.0] * 256
+        for w in re.findall(r"[a-z0-9]+", text.lower()):
+            v[int(hashlib.md5(w[:6].encode()).hexdigest(), 16) % 256] += 1.0  # noqa: S324 - not security
+        norm = math.sqrt(sum(x * x for x in v)) or 1.0
+        return [x / norm for x in v]
+
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        if self.fail_next:
+            raise self.fail_next.pop(0)
+        self.calls.append(len(texts))
+        return [self._vector(t) for t in texts]
+
+    def embed_query(self, text: str) -> list[float]:
+        if self.fail_next:
+            raise self.fail_next.pop(0)
+        return self._vector(text)
+
+
+def embedding_provider(vectors: WordVectors) -> Provider:
+    """A fake "mistral" provider that only embeds."""
+    return Provider("mistral", "", ("mistral_api_key",), lambda m, k, s: None, embed=lambda m, k, s: vectors)
+'@
+#<<<<< END STEP 4.19 <<<<< copy up to the line above
+You should see:    wrote tests/llm_fakes.py
+
+--- STEP 5: prove the 20 files written by M6 are exactly right (your other files are not compared; Step 6 tests that everything works together)
+#>>>>> BEGIN STEP 5 >>>>> copy from the line below
+$expected = [ordered]@{
+    'README.md' = '6ac6fb2b530b3785c9b7ffa207192ee04b1060314bef0d60bbc5b8c67e2bfa5d'
+    'docs/M6-plan.md' = 'f049a35fa056e800c28f6bf25afacd0a9712247ed833512a04d52fc906d56f02'
+    'docs/gap-log.md' = '1217be0382f5ac84d41bf3a7143bc6334dd2eb2df15d5d0ef193451d68de6f78'
+    'docs/rag-rules.md' = '7452b51e50b728073e747b2408ef02fd683b23c9d31f6de8cdfb990d3d15cc38'
+    'requirements.txt' = 'f4bb38e8538bf95c86856f238227af15d618263e2377af2930ca683762f8c07e'
+    'src/assistant/api.py' = 'c87ef04212c446f4ce69a4004a2c4d9e7a998506c343ab99783a74e5e95a3ad8'
+    'src/assistant/api_knowledge.py' = 'daef471ab201c992fcfef45250e93982c11d0b80fd98b202717361f1815d48d9'
+    'src/assistant/api_llm.py' = '0d7f4e7b8fb88557a2cf62b49a6d8406c08f7f6ff6f2f55b7f7f3a296e846e93'
+    'src/assistant/app.py' = '810d81cd20d398f3ccfa551bb53380aae6886984d22dfb0f633e807bbde5194a'
+    'src/assistant/assistants.py' = '99b71e30a34c41c4681ae048536f5bc9a02737f2614b964c67596821347fa95a'
+    'src/assistant/db.py' = 'b9c652d336bafda4468d565696abddad1b68ae14d454e390c2b19482f06267bd'
+    'src/assistant/gateway.py' = 'c23d2bc61878c7e3a6a075c2e9c4449ec4d44c91765b24539b7265ce33545d4c'
+    'src/assistant/jobs.py' = 'a929f482e16689d789d4cfe307abc7b7f07a949af7f818d90cdd6dfb0a49276d'
+    'src/assistant/knowledge.py' = 'a169dd1c03e58334693b90e031f5fe20e27751a3199801f4f0d03d984963174d'
+    'src/assistant/settings.py' = 'bdc4c19935890b6d00d153eb121d21242a1e3263e94856845d392332a3ddde9d'
+    'src/assistant/tables.py' = 'a3cbe75df32ee7526683204a7944f037b67762df41c1dce69ffd69b447516877'
+    'tests/kb_files.py' = '885a52e9e060de1ff6e88717ad6639ca6160375139d00321ed87da8b38e75c8f'
+    'tests/llm_fakes.py' = '9cee163a57d5f1fa9fc254113fc273633a4dc4c4aff2d1eea8a2ebe55cca39ca'
+    'tests/test_api_knowledge.py' = '53e41d3270ab7daa7ee67dfff2dd1c7d9c376962b4c4400a409037de8ca875aa'
+    'tests/test_knowledge.py' = 'e89c89b92835f6e795fb370cf3248cfc1dec50769473db32a4cd910bf0fb9413'
+}
+$sha = [Security.Cryptography.SHA256]::Create()   # compares the text; Windows (CRLF) or LF line endings both count as identical
+$bad = @(foreach ($rel in $expected.Keys) {
+    $p = Join-Path $global:ProjectRoot $rel
+    if (-not (Test-Path $p)) { "MISSING   $rel"; continue }
+    $text = [IO.File]::ReadAllText($p) -replace "`r`n", "`n"
+    $hash = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text))) -replace '-', '').ToLower()
+    if ($hash -ne $expected[$rel]) { "DIFFERENT $rel" }
+})
+if ($bad) { $bad | ForEach-Object { Write-Host $_ -ForegroundColor Red }; throw "$($bad.Count) file(s) differ. Run the part that writes them again (or see TROUBLESHOOTING)." }
+Write-Host "All $($expected.Count) project files are identical to the original." -ForegroundColor Green
+#<<<<< END STEP 5 <<<<< copy up to the line above
+You should see: All 20 project files are identical to the original. (green)
+
+--- STEP 6: run lint, formatting, ALL tests (earlier milestones too) and the settings check
+#>>>>> BEGIN STEP 6 >>>>> copy from the line below
+Set-Location $global:ProjectRoot
+Invoke-Checked 'Lint (ruff check)' { .\.venv\Scripts\python.exe -m ruff check . }
+$ErrorActionPreference = 'Continue'; $fmt = @(.\.venv\Scripts\python.exe -m ruff format --check . 2>&1 | ForEach-Object { "$_" }); $fmtOk = ($LASTEXITCODE -eq 0); $ErrorActionPreference = 'Stop'
+if ($fmtOk) { Write-Host "-- Formatting (ruff format --check): OK" -ForegroundColor Cyan } else {
+    Write-Host "-- Formatting: these files are laid out differently (style only, not an error - continuing):" -ForegroundColor Yellow
+    $fmt | Where-Object { $_ -match '-->|Would reformat' } | Select-Object -First 20 | ForEach-Object { Write-Host "   $_" -ForegroundColor Yellow }
+    Write-Host "   To tidy them automatically, run:  .\.venv\Scripts\python.exe -m ruff format ." -ForegroundColor Yellow
+}
+Invoke-Checked 'All tests, earlier milestones included (pytest)' { .\.venv\Scripts\python.exe -m pytest }
+Invoke-Checked 'Settings (config check)' { .\.venv\Scripts\python.exe src\main.py config check }
+Write-Host "DONE - M6 is set up and every check passed." -ForegroundColor Green
+#<<<<< END STEP 6 <<<<< copy up to the line above
+You should see: All checks passed!, 180 passed, Configuration OK, then DONE (green)
+
+--- STEP 7.1: start the service; http://127.0.0.1:8080/health shows {"status": "ok"}; Ctrl+C stops it
+#>>>>> BEGIN STEP 7.1 (manual - never run automatically) >>>>> copy from the line below
+.\.venv\Scripts\python.exe src\main.py
+#<<<<< END STEP 7.1 <<<<< copy up to the line above
+You should see: database ready (version ...), then listening on ...
+
+--- STEP 7.2: commit on your milestone branch (paste 'git status' first and check the list)
+#>>>>> BEGIN STEP 7.2 (manual - never run automatically) >>>>> copy from the line below
+git status
+git add -A
+git commit -m "M6: knowledge and RAG - index a workspace folder (as a job), hybrid search with re-ranking, sources, access boundary, repair, quality score, contradictions, knowledge graph, document/research/table assistants"
+#<<<<< END STEP 7.2 <<<<< copy up to the line above
+You should see: the list of files, then the commit
+
+==============================================================================
+TROUBLESHOOTING
+==============================================================================
+'M5 files are missing'  -> wrong folder or branch: cd into the repo, git switch to your branch.
+'src\main.py not found'          -> cd into the repository root, paste the line again.
+Could not create .venv            -> install Python 3.12, reopen VS Code, paste the line again.
+pip install failed                -> check the internet/proxy, paste the line again.
+Step 5 says DIFFERENT or MISSING  -> paste the line of the part that writes that file again.
+The one line does nothing         -> the file is not at Downloads\<name>: fix the path in the line.
+Want the old files back          -> they are in %TEMP%\M6-backup-<date> (Step 2).
+
+END OF FILE
