@@ -1,0 +1,290 @@
+==============================================================================
+M2-testing.txt - check every Milestone 2 deliverable (data layer)
+==============================================================================
+Do this AFTER M2-instructions-part1-of-1.txt has finished with the green message:
+  DONE - M2 is set up and every check passed.
+
+HOW TO USE THIS FILE
+  - Open the repository in VS Code, Terminal > New Terminal (one terminal is enough).
+  - Copy the commands between  >>> PASTE  and  <<< END , paste, press Enter.
+  - Check the output against EXPECT. Do the checks in order (later ones use earlier data).
+  - Your real data is NOT touched: SETUP points the assistant at a separate test folder,
+    and CLEAN UP deletes it at the end.
+
+==============================================================================
+SETUP - paste first (again if you open a new terminal)
+==============================================================================
+>>> PASTE
+$py = ".\.venv\Scripts\python.exe"
+$env:ASSISTANT_DATA_DIR = "$HOME\M2-check-data"
+Remove-Item -Recurse -Force $env:ASSISTANT_DATA_DIR -ErrorAction SilentlyContinue
+& $py src\main.py config show | Select-String data_dir
+<<< END
+
+EXPECT: data_dir : C:\Users\<you>\M2-check-data   from environment
+
+==============================================================================
+CHECK 1 - Lasting SQLite storage for everything (tasks, events, notes,
+          conversations + messages, workflows, memory)
+==============================================================================
+>>> PASTE
+@'
+import os, sys; sys.path.insert(0, "src")
+from pathlib import Path
+from assistant.store import Store
+s = Store.open(Path(os.environ["ASSISTANT_DATA_DIR"]))
+p = s.create("project", name="Home")
+s.create("task", title="Buy ghee", project_id=p["id"], due_at="2026-12-20T09:00:00+05:30")
+s.create("event", title="Late flight", start_at="2026-12-16T23:30:00+05:30", end_at="2026-12-17T00:40:00+00:00")
+s.create("note", title="Recipe", body="dal with ghee", tags=["food"], project_id=p["id"])
+c = s.create("conversation", title="Chat")
+s.add_message(c["id"], "user", "is ghee the same as butter?")
+s.create("workflow", name="Morning", definition={"steps": ["weather", "agenda"]})
+s.create("memory", content="Likes tea")
+print("stored one of every kind")
+'@ | & $py -
+& $py src\main.py db status
+<<< END
+
+EXPECT:
+  stored one of every kind
+  database : ...\M2-check-data\assistant.db
+  version  : 2 (latest 2)
+  project 1, task 1, event 1, note 1, conversation 1, workflow 1, memory 1
+Run "& $py src\main.py db status" again later: the data is still there (it is in a file).
+
+==============================================================================
+CHECK 2 - Changing the schema safely, including going back to an earlier version
+==============================================================================
+WHAT IT PROVES: version 2 converted the task "done" flag into "status"; you can go
+down to version 1 and up again; the data survives both ways; a backup is made first.
+
+>>> PASTE
+& $py src\main.py db migrate 1
+& $py src\main.py db status
+& $py src\main.py db migrate
+& $py src\main.py db status
+Get-ChildItem "$env:ASSISTANT_DATA_DIR\backups" -Name
+& $py -m pytest tests\test_db.py -v
+<<< END
+
+EXPECT:
+  down to version 1: tasks: done flag becomes status ...
+  version  : 1 (latest 2)   and still task 1, note 1, ...   (data kept)
+  up to version 2: tasks: done flag becomes status ...
+  version  : 2 (latest 2)   and still the same counts
+  two backup files: assistant-<time>-v2.db and assistant-<time>-v1.db
+  test_db.py: 5 passed (includes: data converted up and down, a failed migration is
+  undone, a database from a newer program is refused, a power cut loses nothing)
+
+==============================================================================
+CHECK 3 - A data-access layer the rest of the system uses without knowing storage
+==============================================================================
+WHAT IT PROVES: every check in this file talks only to Store (create, get, list,
+update, delete, restore, search, history) - no SQL. The service itself uses Store too.
+
+>>> PASTE
+Select-String -Path src\assistant\app.py -Pattern 'Store.open|store.search' | Select-Object -First 3
+& $py -m pytest tests\test_store.py -v
+<<< END
+
+EXPECT: lines from app.py that use Store, then: test_store.py 11 passed
+
+==============================================================================
+CHECK 4 - Clear rules for linked records (what happens when one is deleted)
+==============================================================================
+WHAT IT PROVES: deleting a project sends it and its tasks to the trash; its notes are
+kept (they lose the link only when the trash is emptied); restore brings tasks back.
+The full rules are in docs\data-rules.md ("Links between records").
+
+>>> PASTE
+@'
+import os, sys; sys.path.insert(0, "src")
+from pathlib import Path
+from assistant.store import Store
+s = Store.open(Path(os.environ["ASSISTANT_DATA_DIR"]))
+p = s.create("project", name="Old project")
+s.create("task", title="old task", project_id=p["id"])
+s.create("note", title="old note", project_id=p["id"])
+print("preview :", s.delete_preview("project", p["id"]))
+s.delete("project", p["id"])
+print("tasks of the project after delete:", s.list("task", project_id=p["id"]))
+print("notes of the project after delete:", [n["title"] for n in s.list("note", project_id=p["id"])])
+s.restore("project", p["id"])
+print("tasks after restore:", [t["title"] for t in s.list("task", project_id=p["id"])])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  preview : {'moved to trash': {'project': 1, 'task': 1}, 'kept, unlinked when the trash is emptied': {'note': 1}}
+  tasks of the project after delete: []
+  notes of the project after delete: ['old note']
+  tasks after restore: ['old task']
+
+==============================================================================
+CHECK 5 - Full-text search across notes, tasks and messages
+==============================================================================
+>>> PASTE
+& $py src\main.py search ghee
+& $py src\main.py search GHE
+<<< END
+
+EXPECT: 3 results for each: task "Buy ghee", note "Recipe ... dal with [ghee]" and
+        message "is [ghee] the same as butter?" (case does not matter, prefixes match).
+
+==============================================================================
+CHECK 6 - Change history, and restoring an earlier state
+==============================================================================
+WHAT IT PROVES: every change is a saved version; text from an OLD version can be found;
+an old version can be made current again (Marcus's note from three months ago).
+
+>>> PASTE
+@'
+import os, sys; sys.path.insert(0, "src")
+from pathlib import Path
+from assistant.store import Store
+s = Store.open(Path(os.environ["ASSISTANT_DATA_DIR"]))
+n = s.create("note", title="Idea", body="the useful idea from three months ago")
+s.update("note", n["id"], body="rewritten")
+print("versions:", [(h["version"], h["op"]) for h in s.history("note", n["id"])])
+old = s.search_history("useful idea")[0]
+print("found in old version", old["version"], ":", old["data"]["body"])
+r = s.restore_version("note", n["id"], old["version"])
+print("restored, now version", r["version"], ":", r["body"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  versions: [(1, 'create'), (2, 'update')]
+  found in old version 1 : the useful idea from three months ago
+  restored, now version 3 : the useful idea from three months ago
+
+==============================================================================
+CHECK 7 - Two writers changing the same record (the merge rule)
+==============================================================================
+WHAT IT PROVES: a background job and a request edit the same note. Different fields ->
+both changes kept (merged). Same field -> ConflictError with both values, nothing
+overwritten. Why this rule: see docs\data-rules.md ("Two writers on the same record").
+
+>>> PASTE
+@'
+import os, sys; sys.path.insert(0, "src")
+from pathlib import Path
+from assistant.store import ConflictError, Store
+d = Path(os.environ["ASSISTANT_DATA_DIR"])
+job, request = Store.open(d), Store.open(d)
+n = job.create("note", title="Shopping", body="milk")
+request.update("note", n["id"], title="Shopping list")
+m = job.update("note", n["id"], expected_version=1, body="milk, eggs")
+print("different fields -> merged:", m["title"], "|", m["body"], "| version", m["version"])
+request.update("note", n["id"], body="milk, bread")
+try:
+    job.update("note", n["id"], expected_version=m["version"], body="milk, jam")
+except ConflictError as e:
+    print("same field -> ConflictError:", e.fields)
+print("saved body is still:", job.get("note", n["id"])["body"])
+'@ | & $py -
+<<< END
+
+EXPECT:
+  different fields -> merged: Shopping list | milk, eggs | version 3
+  same field -> ConflictError: {'body': ('milk, jam', 'milk, bread')}
+  saved body is still: milk, bread
+
+==============================================================================
+CHECK 8 - Rules for how long data is kept (safe clean-up you can explain)
+==============================================================================
+WHAT IT PROVES: "db retention" shows what the next clean-up would remove and why;
+"db purge" removes exactly that and nothing else. The plain-language rules are in
+docs\data-rules.md ("How long data is kept"); trash_days and history_days are settings.
+
+>>> PASTE
+@'
+import os, sys; sys.path.insert(0, "src")
+from pathlib import Path
+from assistant.store import Store
+s = Store.open(Path(os.environ["ASSISTANT_DATA_DIR"]))
+s.create("memory", content="temporary reminder", expires_at="2026-01-01T00:00:00+00:00")
+print("created a memory that expired on 2026-01-01")
+'@ | & $py -
+& $py src\main.py db retention
+& $py src\main.py db purge
+& $py src\main.py db retention
+& $py src\main.py db status
+& $py -m pytest tests\test_retention.py -v
+<<< END
+
+EXPECT:
+  memory  <id>  - expired memory
+  1 item(s) would be removed by the next clean-up
+  removed: {'memory': 1}
+  0 item(s) would be removed by the next clean-up
+  db status: memory 1 (the expired one is gone, "Likes tea" is kept)
+  test_retention.py: 4 passed (trash after 30 days with link rules, old history but
+  newest 10 versions kept, expired memories and empty old conversations, live data
+  never removed)
+
+==============================================================================
+CHECK 9 - Tests that never touch real user data
+==============================================================================
+WHAT IT PROVES: every test runs in its own temporary folder; one test checks that.
+
+>>> PASTE
+& $py -m pytest tests\test_app.py -k "never_use_the_real_data" -v
+& $py -m pytest
+<<< END
+
+EXPECT: 1 passed, then: 55 passed (all M1 and M2 tests)
+
+==============================================================================
+CHECK 10 - M1 still works (earlier work keeps working)
+==============================================================================
+>>> PASTE
+& $py src\main.py config check
+& $py -m ruff check .
+<<< END
+
+EXPECT: Configuration OK, then All checks passed!
+Optional: start the service (& $py src\main.py). It prints "database ready (version 2)".
+Then open http://127.0.0.1:8080/health in a browser ({"status": "ok"}) and press Ctrl+C to stop.
+
+==============================================================================
+CHECK 11 - The M2 plan and the documented rules
+==============================================================================
+>>> PASTE
+Get-ChildItem docs -Name
+Get-Content docs\M2-plan.md
+<<< END
+
+EXPECT: M1-design-note.md, M1-plan.md, M2-plan.md, data-rules.md, gap-log.md, and the
+plan shows: Risks, Assumptions, Not clear from the brief, Done when.
+
+==============================================================================
+CLEAN UP - removes the test data folder (your real data was never used)
+==============================================================================
+>>> PASTE
+Remove-Item -Recurse -Force $env:ASSISTANT_DATA_DIR
+Remove-Item Env:ASSISTANT_DATA_DIR
+git status
+<<< END
+
+EXPECT: git status lists only project files (nothing from the test folder).
+
+==============================================================================
+QUICK SUMMARY - which check proves which M2 deliverable (PDF page 5)
+==============================================================================
+  Lasting SQLite storage for everything ................ CHECK 1
+  Safe schema changes, including going back ............ CHECK 2
+  Data-access layer hiding how storage works ........... CHECK 3
+  Documented rules for linked records .................. CHECK 4
+  Full-text search across notes, tasks, messages ....... CHECK 5
+  Change history with restore .......................... CHECK 6
+  Rules for two writers on the same record ............. CHECK 7
+  Rules for how long data is kept ...................... CHECK 8
+  Tests that never touch real user data ................ CHECK 9
+  Earlier work keeps working (M1) ...................... CHECK 10
+  One-page plan ("Before you code") .................... CHECK 11
+  Scenario: battery dies mid-write ..................... CHECK 2 (power cut test)
+
+If any output looks different from EXPECT, copy it and ask for help.
+END OF FILE
